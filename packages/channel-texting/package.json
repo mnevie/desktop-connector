@@ -1,0 +1,28 @@
+{
+  "name": "@mnevie/channel-texting",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Apple Messages (chat.db) local channel driver for Mnevie Desktop Connector (Apache-2.0).",
+  "license": "Apache-2.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test:unit": "vitest run tests --testTimeout=30000"
+  },
+  "dependencies": {
+    "@mnevie/connector-kit": "0.1.0",
+    "@mnevie/ingestion-client": "0.2.0",
+    "@mnevie/ingestion-protocol": "0.2.0",
+    "better-sqlite3-multiple-ciphers": "^13.2.0",
+    "zod": "^3.24.1"
+  }
+}

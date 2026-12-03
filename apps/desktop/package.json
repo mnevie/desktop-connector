@@ -1,0 +1,26 @@
+{
+  "name": "@mnevie/desktop-connector",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Unified Mnevie Connector desktop application (Apache-2.0).",
+  "license": "Apache-2.0",
+  "author": "Mnevie",
+  "type": "module",
+  "main": "./dist/main.js",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.ui.json --noEmit",
+    "test:unit": "vitest run tests --testTimeout=30000",
+    "package:smoke": "pnpm run build && electron-builder --dir --config electron-builder.smoke.yml",
+    "smoke:electron": "node scripts/electron-smoke.mjs"
+  },
+  "dependencies": {
+    "@mnevie/channel-texting": "workspace:*",
+    "@mnevie/channel-whatsapp": "workspace:*",
+    "@mnevie/connector-kit": "0.1.0",
+    "@mnevie/ingestion-client": "0.2.0",
+    "@mnevie/ingestion-protocol": "0.2.0",
+    "better-sqlite3-multiple-ciphers": "^13.2.0",
+    "electron-updater": "^6.8.11"
+  }
+}

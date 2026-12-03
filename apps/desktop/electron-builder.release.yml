@@ -1,0 +1,34 @@
+appId: com.mnevie.desktop-connector
+productName: Mnevie Connector
+electronVersion: "45.6.0"
+asar: true
+asarUnpack:
+  - "**/*.node"
+directories:
+  output: release
+  buildResources: build
+files:
+  - dist/**
+  - package.json
+extraResources:
+  - from: ../../packages/channel-texting/dist/native
+    to: native
+extraMetadata:
+  main: dist/main.js
+publish:
+  - provider: generic
+    url: https://github.com/mnevie/desktop-connector/releases/latest/download
+mac:
+  category: public.app-category.productivity
+  hardenedRuntime: true
+  gatekeeperAssess: false
+  entitlements: build/entitlements.mac.plist
+  entitlementsInherit: build/entitlements.mac.inherit.plist
+  target:
+    - dmg
+    - zip
+win:
+  target:
+    - nsis
+    - dir
+  verifyUpdateCodeSignature: true

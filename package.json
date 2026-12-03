@@ -1,0 +1,38 @@
+{
+  "name": "mnevie-desktop-connector-monorepo",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Unified Mnevie Connector desktop monorepo combining Apple Messages (macOS) and WhatsApp (macOS + Windows) channel drivers (Apache-2.0).",
+  "license": "Apache-2.0",
+  "type": "module",
+  "packageManager": "pnpm@11.25.0",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/mnevie/desktop-connector.git"
+  },
+  "scripts": {
+    "build": "pnpm --filter @mnevie/channel-texting run build && pnpm --filter @mnevie/channel-whatsapp run build && pnpm --filter @mnevie/desktop-connector run build",
+    "typecheck": "pnpm -r run typecheck",
+    "lint:eslint": "eslint .",
+    "check:boundaries": "node scripts/check-boundaries.mjs",
+    "lint": "pnpm run lint:eslint && pnpm run check:boundaries",
+    "test:boundaries": "node --test scripts/check-boundaries.test.mjs",
+    "test:unit": "pnpm -r --workspace-concurrency=1 run test:unit",
+    "test": "pnpm run build && pnpm run test:boundaries && pnpm run test:unit",
+    "package:smoke": "pnpm run build && pnpm --filter @mnevie/desktop-connector run package:smoke",
+    "smoke:electron": "pnpm --filter @mnevie/desktop-connector run smoke:electron"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.15.0",
+    "@types/node": "^22.10.2",
+    "electron": "45.6.0",
+    "electron-builder": "^26.18.0",
+    "eslint": "^9.15.0",
+    "typescript": "^5.7.2",
+    "typescript-eslint": "^8.15.0",
+    "vitest": "^2.1.8"
+  }
+}
