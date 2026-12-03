@@ -374,7 +374,7 @@ describe("TextingConnectorService multi-Mac runtime & lifecycle", () => {
     } finally {
       await httpServer.close();
       tempChatDb.cleanup();
-      try { fs.rmSync(userDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch {}
+      try { fs.rmSync(userDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch { /* ignore transient Windows EBUSY */ }
     }
   });
 
@@ -539,7 +539,7 @@ describe("TextingConnectorService multi-Mac runtime & lifecycle", () => {
     } finally {
       await httpServer.close();
       tempChatDb.cleanup();
-      try { fs.rmSync(userDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch {}
+      try { fs.rmSync(userDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch { /* ignore transient Windows EBUSY */ }
     }
   });
 
@@ -679,7 +679,7 @@ describe("TextingConnectorService multi-Mac runtime & lifecycle", () => {
       process.off("unhandledRejection", onUnhandled);
       await httpServer.close();
       tempChatDb.cleanup();
-      try { fs.rmSync(userDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch {}
+      try { fs.rmSync(userDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch { /* ignore transient Windows EBUSY */ }
     }
   });
 
@@ -837,7 +837,7 @@ describe("TextingConnectorService multi-Mac runtime & lifecycle", () => {
     } finally {
       await httpServer.close();
       tempChatDb.cleanup();
-      try { fs.rmSync(userDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch {}
+      try { fs.rmSync(userDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch { /* ignore transient Windows EBUSY */ }
     }
   });
 
@@ -1024,7 +1024,7 @@ describe("TextingConnectorService multi-Mac runtime & lifecycle", () => {
     } finally {
       await httpServer.close();
       tempChatDb.cleanup();
-      try { fs.rmSync(userDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch {}
+      try { fs.rmSync(userDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch { /* ignore transient Windows EBUSY */ }
     }
   });
 
@@ -1122,7 +1122,7 @@ describe("TextingConnectorService multi-Mac runtime & lifecycle", () => {
     } finally {
       await httpServer.close();
       tempChatDb.cleanup();
-      try { fs.rmSync(userDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch {}
+      try { fs.rmSync(userDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch { /* ignore transient Windows EBUSY */ }
     }
   });
 
@@ -1197,7 +1197,7 @@ describe("TextingConnectorService multi-Mac runtime & lifecycle", () => {
     } finally {
       await httpServer.close();
       tempChatDb.cleanup();
-      try { fs.rmSync(userDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch {}
+      try { fs.rmSync(userDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch { /* ignore transient Windows EBUSY */ }
     }
   });
 
@@ -1296,7 +1296,7 @@ describe("TextingConnectorService multi-Mac runtime & lifecycle", () => {
     } finally {
       await httpServer.close();
       tempChatDb.cleanup();
-      try { fs.rmSync(userDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch {}
+      try { fs.rmSync(userDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch { /* ignore transient Windows EBUSY */ }
     }
   });
 
@@ -1443,7 +1443,7 @@ describe("TextingConnectorService multi-Mac runtime & lifecycle", () => {
     } finally {
       await httpServer.close();
       tempChatDb.cleanup();
-      try { fs.rmSync(userDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch {}
+      try { fs.rmSync(userDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch { /* ignore transient Windows EBUSY */ }
     }
   });
 
@@ -1572,7 +1572,7 @@ describe("TextingConnectorService multi-Mac runtime & lifecycle", () => {
     } finally {
       await httpServer.close();
       tempChatDb.cleanup();
-      try { fs.rmSync(userDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch {}
+      try { fs.rmSync(userDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch { /* ignore transient Windows EBUSY */ }
     }
   });
 });
