@@ -9,6 +9,7 @@ import {
   createInMemorySecretStore,
   createNoopTrayAdapter,
   createNoopUpdaterAdapter,
+  getPlatformKind,
   type NotificationOptions,
   type PlatformAdapters,
 } from "@mnevie/connector-kit/platform";
@@ -338,8 +339,10 @@ describe("TextingConnectorService multi-Mac runtime & lifecycle", () => {
       const diag = await svc1.exportDiagnostics();
       expect(diag.snapshot.appId).toBe(TEXTING_CONNECTOR_APP_ID);
       expect(diag.snapshot.deviceId).toBe(firstDeviceKey);
-      const diagMode = fs.statSync(diag.filePath).mode & 0o777;
-      expect(diagMode).toBe(0o600);
+      if (getPlatformKind() !== "windows") {
+        const diagMode = fs.statSync(diag.filePath).mode & 0o777;
+        expect(diagMode).toBe(0o600);
+      }
 
       // Stop and restart on same store: deviceKey MUST persist!
       await svc1.stop();
