@@ -1,0 +1,721 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'none';"
+    />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Mnevie Connector</title>
+    <style>
+      :root {
+        color-scheme: light;
+        --bg: #f6f7fb;
+        --sidebar: #eef1f6;
+        --card: #ffffff;
+        --border: #dfe4ee;
+        --text: #111827;
+        --muted: #6b7280;
+        --primary: #1d4ed8;
+        --primary-hover: #1e40af;
+        --danger: #b91c1c;
+        --danger-bg: #fee2e2;
+        --warn: #92400e;
+        --warn-bg: #fef3c7;
+        --ok-bg: #dcfce7;
+        --ok-text: #166534;
+        --ok-dot: #16a34a;
+        --warn-dot: #d97706;
+        --err-dot: #dc2626;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        background: var(--bg);
+        color: var(--text);
+        line-height: 1.45;
+        font-size: 13px;
+      }
+      .app-shell {
+        display: flex;
+        min-height: 100vh;
+      }
+      .sidebar {
+        width: 240px;
+        flex-shrink: 0;
+        background: var(--sidebar);
+        border-right: 1px solid var(--border);
+        padding: 16px 12px;
+        display: flex;
+        flex-direction: column;
+        justify-content: space-between;
+        gap: 16px;
+      }
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        padding: 4px 8px;
+      }
+      .brand-mark {
+        width: 28px;
+        height: 28px;
+        border-radius: 8px;
+        background: var(--primary);
+        color: #fff;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        font-weight: 700;
+        font-size: 14px;
+      }
+      .brand-title { font-weight: 700; font-size: 14px; }
+      .brand-sub { font-size: 12px; color: var(--muted); }
+      .nav-section-label {
+        font-size: 11px;
+        font-weight: 700;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        color: var(--muted);
+        padding: 10px 10px 4px;
+      }
+      .nav-list {
+        display: flex;
+        flex-direction: column;
+        gap: 3px;
+      }
+      .nav-item {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        width: 100%;
+        border: none;
+        background: transparent;
+        color: var(--text);
+        padding: 8px 10px;
+        border-radius: 8px;
+        font-size: 13px;
+        font-weight: 600;
+        cursor: pointer;
+        text-align: left;
+      }
+      .nav-item:hover { background: rgba(17, 24, 39, 0.05); }
+      .nav-item.active {
+        background: var(--primary);
+        color: #fff;
+      }
+      .nav-sub {
+        margin-left: 16px;
+        padding-left: 12px;
+        border-left: 1px solid var(--border);
+        font-weight: 500;
+        padding-top: 6px;
+        padding-bottom: 6px;
+      }
+      .nav-dot-wrap { display: inline-flex; align-items: center; gap: 8px; }
+      .dot { width: 8px; height: 8px; border-radius: 999px; background: #9ca3af; display: inline-block; }
+      .dot[data-status="connected"] { background: var(--ok-dot); }
+      .dot[data-status="paused"], .dot[data-status="reconnecting"] { background: var(--warn-dot); }
+      .dot[data-status="requires_reconnect"], .dot[data-status="update_required"], .dot[data-status="takeover_displaced"] { background: var(--err-dot); }
+      .count-pill {
+        font-size: 11px;
+        padding: 1px 7px;
+        border-radius: 999px;
+        background: rgba(17, 24, 39, 0.08);
+        color: inherit;
+      }
+      .nav-item.active .count-pill {
+        background: rgba(255, 255, 255, 0.22);
+      }
+      .main {
+        flex: 1;
+        min-width: 0;
+        padding: 20px 24px 32px;
+        max-width: 960px;
+      }
+      .page-header {
+        display: flex;
+        justify-content: space-between;
+        align-items: flex-start;
+        gap: 12px;
+        flex-wrap: wrap;
+        margin-bottom: 16px;
+      }
+      h1 { font-size: 18px; margin: 0; }
+      h2 { font-size: 15px; margin: 0 0 8px; }
+      .sub { font-size: 12px; color: var(--muted); }
+      .badge {
+        display: inline-block;
+        padding: 3px 10px;
+        border-radius: 999px;
+        font-size: 12px;
+        font-weight: 600;
+        background: #e5e7eb;
+        color: #1f2937;
+      }
+      .badge[data-status="connected"],
+      .badge[data-status="granted"],
+      .badge[data-status="authorized"] {
+        background: var(--ok-bg);
+        color: var(--ok-text);
+      }
+      .badge[data-status="paused"],
+      .badge[data-status="reconnecting"],
+      .badge[data-status="skipped"],
+      .badge[data-status="not_determined"],
+      .badge[data-status="database_busy"],
+      .badge[data-status="chat_db_not_found"] {
+        background: var(--warn-bg);
+        color: var(--warn);
+      }
+      .badge[data-status="requires_reconnect"],
+      .badge[data-status="update_required"],
+      .badge[data-status="takeover_displaced"],
+      .badge[data-status="full_disk_access_denied"],
+      .badge[data-status="denied"],
+      .badge[data-status="restricted"],
+      .badge[data-status="database_corrupt"] {
+        background: var(--danger-bg);
+        color: var(--danger);
+      }
+      .card {
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        padding: 16px;
+        margin-bottom: 14px;
+      }
+      .card-header {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 10px;
+        margin-bottom: 8px;
+      }
+      .cards-2col {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+        gap: 14px;
+      }
+      .grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+        gap: 10px;
+        margin-bottom: 12px;
+      }
+      .metric {
+        background: #f9fafb;
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 8px 10px;
+      }
+      .metric .label { font-size: 11px; color: var(--muted); }
+      .metric .val { font-size: 13px; font-weight: 600; margin-top: 2px; word-break: break-word; }
+      .banner {
+        border-radius: 8px;
+        padding: 11px 14px;
+        margin-bottom: 12px;
+        font-size: 13px;
+        border: 1px solid transparent;
+      }
+      .banner.warn { background: var(--warn-bg); color: var(--warn); border-color: #fcd34d; }
+      .banner.danger { background: var(--danger-bg); color: var(--danger); border-color: #fca5a5; }
+      .banner-actions { margin-top: 8px; display: flex; gap: 8px; flex-wrap: wrap; }
+      .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+      .btn {
+        border: 1px solid var(--border);
+        background: #fff;
+        color: var(--text);
+        border-radius: 7px;
+        padding: 6px 12px;
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      .btn:hover:not(:disabled) { background: #f3f4f6; }
+      .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+      .btn.primary { background: var(--primary); border-color: var(--primary); color: #fff; }
+      .btn.primary:hover:not(:disabled) { background: var(--primary-hover); }
+      .btn.danger { background: var(--danger); border-color: var(--danger); color: #fff; }
+      input[type="text"], input[type="tel"], select {
+        border: 1px solid var(--border);
+        border-radius: 7px;
+        padding: 6px 10px;
+        font-size: 12px;
+        background: #fff;
+      }
+      .chat-list {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        margin-top: 10px;
+        max-height: 360px;
+        overflow-y: auto;
+      }
+      .chat-item {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 10px;
+        padding: 9px 11px;
+        border: 1px solid var(--border);
+        border-radius: 8px;
+      }
+      .chat-item.excluded { background: #f9fafb; opacity: 0.72; }
+      .chat-meta { min-width: 0; }
+      .chat-title { font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .chat-sub { font-size: 11px; color: var(--muted); }
+      .chat-controls { display: flex; gap: 12px; align-items: center; flex-shrink: 0; font-size: 12px; }
+      .qr-box {
+        margin-top: 12px;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        padding: 14px;
+        border: 1px dashed var(--border);
+        border-radius: 8px;
+        background: #fafafa;
+      }
+      .qr-box img { width: 200px; height: 200px; }
+      .pairing-code {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 22px;
+        font-weight: 700;
+        letter-spacing: 3px;
+        padding: 10px 14px;
+        background: #f3f4f6;
+        border-radius: 8px;
+        margin-top: 10px;
+        display: inline-block;
+      }
+      pre {
+        background: #0f172a;
+        color: #e2e8f0;
+        padding: 12px;
+        border-radius: 8px;
+        font-size: 11px;
+        max-height: 260px;
+        overflow: auto;
+      }
+      .steps { margin: 8px 0 12px 18px; padding: 0; font-size: 12px; }
+      .steps li { margin-bottom: 4px; }
+      .hidden { display: none !important; }
+    </style>
+  </head>
+  <body>
+    <div class="app-shell">
+      <aside class="sidebar">
+        <div>
+          <div class="brand">
+            <div class="brand-mark">M</div>
+            <div>
+              <div class="brand-title">Mnevie Connector</div>
+              <div class="brand-sub" id="sidebar-meta">Loading…</div>
+            </div>
+          </div>
+
+          <div class="nav-list" style="margin-top: 12px;">
+            <button type="button" class="nav-item active" data-nav="overview">Overview</button>
+
+            <div class="nav-section-label">Channels</div>
+
+            <button type="button" class="nav-item" data-nav="texting" id="nav-texting">
+              <span class="nav-dot-wrap">
+                <span class="dot" id="nav-dot-texting"></span>
+                <span>Apple Messages</span>
+              </span>
+              <span class="count-pill hidden" id="nav-texting-os-pill">macOS</span>
+            </button>
+            <button type="button" class="nav-item nav-sub" data-nav="texting-filters" id="nav-texting-filters">
+              <span>Filters</span>
+              <span class="count-pill" id="nav-count-texting">0</span>
+            </button>
+
+            <button type="button" class="nav-item" data-nav="whatsapp" id="nav-whatsapp" style="margin-top: 4px;">
+              <span class="nav-dot-wrap">
+                <span class="dot" id="nav-dot-whatsapp"></span>
+                <span>WhatsApp</span>
+              </span>
+            </button>
+            <button type="button" class="nav-item nav-sub" data-nav="whatsapp-filters" id="nav-whatsapp-filters">
+              <span>Filters</span>
+              <span class="count-pill" id="nav-count-whatsapp">0</span>
+            </button>
+
+            <div class="nav-section-label">App</div>
+            <button type="button" class="nav-item" data-nav="diagnostics">Updates &amp; Diagnostics</button>
+          </div>
+        </div>
+
+        <div class="sub" style="padding: 8px;">
+          Isolated channel stores &amp; workers<br />
+          <span id="sidebar-endpoint">ingest.mnevie.com</span>
+        </div>
+      </aside>
+
+      <main class="main">
+        <div id="global-error-banner" class="banner warn hidden"></div>
+
+        <!-- ==================== OVERVIEW ==================== -->
+        <section id="view-overview" class="view-panel">
+          <div class="page-header">
+            <div>
+              <h1>Overview</h1>
+              <div class="sub">Each channel runs with its own installation, encryption store, and filters.</div>
+            </div>
+          </div>
+
+          <div class="cards-2col">
+            <!-- Apple Messages Overview Card -->
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h2>Apple Messages</h2>
+                  <div class="sub">iMessage, SMS, MMS &amp; RCS (read-only)</div>
+                </div>
+                <span class="badge" id="ov-txt-badge">Unavailable</span>
+              </div>
+              <div id="ov-txt-unavail" class="sub hidden" style="margin: 10px 0;">
+                Apple Messages requires macOS (<code>~/Library/Messages/chat.db</code>).
+              </div>
+              <div id="ov-txt-metrics" class="grid">
+                <div class="metric"><div class="label">Account</div><div class="val" id="ov-txt-auth">—</div></div>
+                <div class="metric"><div class="label">Last Seen</div><div class="val" id="ov-txt-seen">Never</div></div>
+                <div class="metric"><div class="label">Queued</div><div class="val" id="ov-txt-queued">0</div></div>
+              </div>
+              <div class="row" style="justify-content: space-between;">
+                <div class="row">
+                  <button type="button" class="btn primary" id="btn-ov-txt-signin">Sign in</button>
+                  <button type="button" class="btn" id="btn-ov-txt-pause">Pause</button>
+                </div>
+                <div class="row">
+                  <button type="button" class="btn" data-goto="texting-filters" id="btn-ov-txt-filters">Filters</button>
+                  <button type="button" class="btn primary" data-goto="texting">Configure &rarr;</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- WhatsApp Overview Card -->
+            <div class="card">
+              <div class="card-header">
+                <div>
+                  <h2>WhatsApp</h2>
+                  <div class="sub">Local linked-device worker</div>
+                </div>
+                <span class="badge" id="ov-wa-badge">Disconnected</span>
+              </div>
+              <div class="grid">
+                <div class="metric"><div class="label">Account</div><div class="val" id="ov-wa-auth">—</div></div>
+                <div class="metric"><div class="label">Last Seen</div><div class="val" id="ov-wa-seen">Never</div></div>
+                <div class="metric"><div class="label">Queued</div><div class="val" id="ov-wa-queued">0</div></div>
+              </div>
+              <div class="row" style="justify-content: space-between;">
+                <div class="row">
+                  <button type="button" class="btn primary" id="btn-ov-wa-signin">Sign in</button>
+                  <button type="button" class="btn" id="btn-ov-wa-pause">Pause</button>
+                </div>
+                <div class="row">
+                  <button type="button" class="btn" data-goto="whatsapp-filters">Filters</button>
+                  <button type="button" class="btn primary" data-goto="whatsapp">Configure &rarr;</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== APPLE MESSAGES ==================== -->
+        <section id="view-texting" class="view-panel hidden">
+          <div class="page-header">
+            <div>
+              <div class="row">
+                <h1>Apple Messages</h1>
+                <span class="badge" id="txt-badge">Disconnected</span>
+              </div>
+              <div class="sub">Local read-only <code>~/Library/Messages/chat.db</code> reader</div>
+            </div>
+            <div class="row" id="txt-header-actions">
+              <button type="button" class="btn" data-goto="texting-filters">Filters &rarr;</button>
+              <button type="button" class="btn primary" id="btn-txt-signin">Sign in to Mnevie</button>
+              <button type="button" class="btn" id="btn-txt-pause">Pause Sync</button>
+              <button type="button" class="btn" id="btn-txt-disconnect-ask">Disconnect &amp; Wipe…</button>
+            </div>
+          </div>
+
+          <div id="txt-unavailable-card" class="card hidden">
+            <h2>macOS Only Channel</h2>
+            <p class="sub">Apple Messages reads <code>~/Library/Messages/chat.db</code> on macOS. It is disabled on this OS while WhatsApp remains active.</p>
+          </div>
+
+          <div id="txt-content">
+            <div id="txt-takeover-banner" class="banner danger hidden">
+              <strong>Active on another computer.</strong>
+              <div>This Mac's Apple Messages connector state was wiped cleanly because another computer took over this installation.</div>
+              <div class="banner-actions">
+                <button type="button" class="btn primary" id="btn-txt-takeover">Sign in &amp; Take Over Here</button>
+              </div>
+            </div>
+
+            <div id="txt-schema-banner" class="banner danger hidden">
+              <strong>Messages Database Schema Unsupported</strong>
+              <div>This macOS Messages database schema is unrecognized. Capture was automatically paused.</div>
+            </div>
+
+            <div id="txt-fda-banner" class="banner warn hidden">
+              <strong>Full Disk Access Required</strong>
+              <div>Grant Full Disk Access so Mnevie Connector can read Apple Messages (read-only).</div>
+              <div class="banner-actions">
+                <button type="button" class="btn primary" id="btn-txt-banner-open-fda">Open System Settings (Full Disk Access)</button>
+                <button type="button" class="btn" id="btn-txt-banner-recheck-fda">Re-check Access</button>
+              </div>
+            </div>
+
+            <div id="txt-disconnect-confirm" class="banner danger hidden">
+              <strong>Disconnect and wipe Apple Messages local state?</strong>
+              <div>Revokes only this Mac's Apple Messages installation and deletes its local spool. WhatsApp and Apple Messages history are untouched.</div>
+              <div class="banner-actions">
+                <button type="button" class="btn danger" id="btn-txt-disconnect-yes">Yes, Disconnect &amp; Wipe</button>
+                <button type="button" class="btn" id="btn-txt-disconnect-no">Cancel</button>
+              </div>
+            </div>
+
+            <div class="grid">
+              <div class="metric"><div class="label">Mnevie Account</div><div class="val" id="txt-m-auth">—</div></div>
+              <div class="metric"><div class="label">Apple Messages</div><div class="val" id="txt-m-account">—</div></div>
+              <div class="metric"><div class="label">Full Disk Access</div><div class="val" id="txt-m-fda">—</div></div>
+              <div class="metric"><div class="label">Contacts</div><div class="val" id="txt-m-contacts">—</div></div>
+              <div class="metric"><div class="label">Last Seen</div><div class="val" id="txt-m-seen">Never</div></div>
+              <div class="metric"><div class="label">Queued Events</div><div class="val" id="txt-m-queued">0</div></div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <h2>1. Full Disk Access (Required — Read-Only)</h2>
+                <span class="badge" id="txt-fda-badge">Checking…</span>
+              </div>
+              <ol class="steps">
+                <li>Click <strong>Open System Settings (Full Disk Access)</strong>.</li>
+                <li>Toggle on <strong>Mnevie Connector</strong> under <strong>Privacy &amp; Security → Full Disk Access</strong>.</li>
+                <li>Return here — access is detected automatically, or click <strong>Re-check Access</strong>.</li>
+              </ol>
+              <div class="row">
+                <button type="button" class="btn primary" id="btn-txt-open-fda">Open System Settings (Full Disk Access)</button>
+                <button type="button" class="btn" id="btn-txt-recheck-fda">Re-check Access</button>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <h2>2. macOS Contacts (Optional Name Enrichment)</h2>
+                <span class="badge" id="txt-contacts-badge">Optional</span>
+              </div>
+              <p class="sub">Optional: Resolve phone numbers and emails to contact names. Skipping keeps messages working in handle-only mode.</p>
+              <div class="row" style="margin-top: 8px;">
+                <button type="button" class="btn primary" id="btn-txt-request-contacts">Grant Contacts Access</button>
+                <button type="button" class="btn hidden" id="btn-txt-open-contacts">Open Contacts Settings</button>
+                <button type="button" class="btn" id="btn-txt-skip-contacts">Continue Without Contacts</button>
+              </div>
+            </div>
+
+            <div class="card">
+              <h2>3. Initial Sync Window (Catch-Up)</h2>
+              <p class="sub">Default is live messages only from connect time. Optionally catch up 1–7 days of recent history.</p>
+              <div class="row" style="margin-top: 8px;">
+                <label class="row"><input type="radio" name="txt-sync-mode" value="live" id="txt-radio-live" checked /> Live only</label>
+                <label class="row"><input type="radio" name="txt-sync-mode" value="backfill" id="txt-radio-backfill" /> Catch up</label>
+                <select id="txt-select-days">
+                  <option value="1">1 day</option>
+                  <option value="3">3 days</option>
+                  <option value="7" selected>7 days</option>
+                </select>
+                <button type="button" class="btn" id="btn-txt-save-window">Apply Window</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== APPLE MESSAGES FILTERS ==================== -->
+        <section id="view-texting-filters" class="view-panel hidden">
+          <div class="page-header">
+            <div>
+              <h1>Apple Messages &rsaquo; Filters</h1>
+              <div class="sub">Excluded chats never upload member lists or message bodies. Attachments default to <strong>OFF</strong>.</div>
+            </div>
+            <div class="row">
+              <button type="button" class="btn" id="btn-txt-refresh-chats">Refresh Chats</button>
+              <button type="button" class="btn" id="btn-txt-refresh-policy">Refresh Policy</button>
+              <button type="button" class="btn" id="btn-txt-web-settings">Web Channel Settings &nearr;</button>
+            </div>
+          </div>
+          <div class="card">
+            <div class="row" style="margin-bottom: 10px;">
+              <input type="text" id="input-txt-search" placeholder="Filter Apple Messages chats by title or ID…" style="flex: 1; min-width: 180px;" />
+              <select id="select-txt-filter-mode">
+                <option value="opt_out">Local Mode: Opt-out (sync except excluded)</option>
+                <option value="opt_in">Local Mode: Opt-in (sync only included)</option>
+              </select>
+            </div>
+            <div class="sub" id="txt-policy-meta">Server filter mode: —</div>
+            <div class="chat-list" id="txt-chat-list"></div>
+          </div>
+        </section>
+
+        <!-- ==================== WHATSAPP ==================== -->
+        <section id="view-whatsapp" class="view-panel hidden">
+          <div class="page-header">
+            <div>
+              <div class="row">
+                <h1>WhatsApp</h1>
+                <span class="badge" id="wa-badge">Disconnected</span>
+              </div>
+              <div class="sub">Isolated linked-device worker &amp; encrypted Signal key store</div>
+            </div>
+            <div class="row">
+              <button type="button" class="btn" data-goto="whatsapp-filters">Filters &rarr;</button>
+              <button type="button" class="btn primary" id="btn-wa-signin">Sign in to Mnevie</button>
+              <button type="button" class="btn" id="btn-wa-pause">Pause Sync</button>
+              <button type="button" class="btn" id="btn-wa-relink">Relink WhatsApp</button>
+              <button type="button" class="btn" id="btn-wa-disconnect-ask">Disconnect &amp; Wipe…</button>
+            </div>
+          </div>
+
+          <div id="wa-takeover-banner" class="banner danger hidden">
+            <strong>Active on another computer.</strong>
+            <div>This device's local WhatsApp session and Signal keys were wiped cleanly because another computer took over your WhatsApp installation.</div>
+            <div class="banner-actions">
+              <button type="button" class="btn primary" id="btn-wa-takeover">Sign in &amp; Take Over Here</button>
+            </div>
+          </div>
+
+          <div id="wa-disconnect-confirm" class="banner danger hidden">
+            <strong>Disconnect and wipe WhatsApp local state?</strong>
+            <div>Logs out WhatsApp on this device and deletes local Signal keys and queued offline events.</div>
+            <div class="banner-actions">
+              <button type="button" class="btn danger" id="btn-wa-disconnect-yes">Yes, Disconnect &amp; Wipe</button>
+              <button type="button" class="btn" id="btn-wa-disconnect-no">Cancel</button>
+            </div>
+          </div>
+
+          <div id="wa-risk-gate" class="card hidden">
+            <h2>Important Account-Risk Disclosure (WhatsApp Only)</h2>
+            <p class="sub" style="color: var(--text);">
+              Mnevie Connector links to WhatsApp using an <strong>unofficial linked-device protocol</strong>. WhatsApp does not officially endorse third-party desktop clients and may restrict or suspend accounts that use unofficial clients.
+            </p>
+            <label class="row" style="margin: 10px 0;">
+              <input type="checkbox" id="chk-wa-risk" />
+              <span>I understand the risks of using an unofficial linked-device WhatsApp client.</span>
+            </label>
+            <button type="button" class="btn primary" id="btn-wa-accept-risk" disabled>I understand and accept the risks</button>
+          </div>
+
+          <div class="grid">
+            <div class="metric"><div class="label">Mnevie Account</div><div class="val" id="wa-m-auth">—</div></div>
+            <div class="metric"><div class="label">WhatsApp Account</div><div class="val" id="wa-m-account">—</div></div>
+            <div class="metric"><div class="label">Pairing State</div><div class="val" id="wa-m-pairing">—</div></div>
+            <div class="metric"><div class="label">Last Seen</div><div class="val" id="wa-m-seen">Never</div></div>
+            <div class="metric"><div class="label">Queued Events</div><div class="val" id="wa-m-queued">0</div></div>
+          </div>
+
+          <div class="card">
+            <h2>Pair WhatsApp Linked Device</h2>
+            <p class="sub" id="wa-pairing-note">Accept the account-risk disclosure above before pairing.</p>
+            <div class="row" style="margin-top: 8px;">
+              <button type="button" class="btn primary" id="btn-wa-start-qr">Generate QR Code</button>
+              <input type="tel" id="input-wa-phone" placeholder="+15551234567" />
+              <button type="button" class="btn" id="btn-wa-pair-code">Pair with Phone Number</button>
+            </div>
+            <div id="wa-qr-box" class="qr-box hidden">
+              <img id="wa-qr-img" alt="WhatsApp Pairing QR Code" />
+              <div class="sub" style="margin-top: 8px;">Scan in WhatsApp &rarr; Linked Devices &rarr; Link a Device</div>
+            </div>
+            <div id="wa-code-box" class="hidden">
+              <div class="pairing-code" id="wa-code-val"></div>
+              <div class="sub" style="margin-top: 4px;">Enter this code in WhatsApp &rarr; Linked Devices &rarr; Link with phone number instead.</div>
+            </div>
+          </div>
+
+          <div class="card">
+            <h2>Initial Sync Window (Catch-Up)</h2>
+            <p class="sub">Default is live messages only from connect time. Optionally catch up 1–7 days of recent history during pairing.</p>
+            <div class="row" style="margin-top: 8px;">
+              <label class="row"><input type="radio" name="wa-sync-mode" value="live" id="wa-radio-live" checked /> Live only</label>
+              <label class="row"><input type="radio" name="wa-sync-mode" value="backfill" id="wa-radio-backfill" /> Catch up</label>
+              <select id="wa-select-days">
+                <option value="1">1 day</option>
+                <option value="3">3 days</option>
+                <option value="7" selected>7 days</option>
+              </select>
+              <button type="button" class="btn" id="btn-wa-save-window">Apply Window</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== WHATSAPP FILTERS ==================== -->
+        <section id="view-whatsapp-filters" class="view-panel hidden">
+          <div class="page-header">
+            <div>
+              <h1>WhatsApp &rsaquo; Filters</h1>
+              <div class="sub">Excluded chats never upload member lists or message bodies. Attachments default to <strong>OFF</strong>.</div>
+            </div>
+            <div class="row">
+              <button type="button" class="btn" id="btn-wa-refresh-policy">Refresh Policy</button>
+              <button type="button" class="btn" id="btn-wa-web-settings">Web Channel Settings &nearr;</button>
+            </div>
+          </div>
+          <div class="card">
+            <div class="row" style="margin-bottom: 10px;">
+              <input type="text" id="input-wa-search" placeholder="Filter WhatsApp chats by title or ID…" style="flex: 1; min-width: 180px;" />
+              <select id="select-wa-filter-mode">
+                <option value="opt_out">Local Mode: Opt-out (sync except excluded)</option>
+                <option value="opt_in">Local Mode: Opt-in (sync only included)</option>
+              </select>
+            </div>
+            <div class="sub" id="wa-policy-meta">Server filter mode: —</div>
+            <div class="chat-list" id="wa-chat-list"></div>
+          </div>
+        </section>
+
+        <!-- ==================== UPDATES & DIAGNOSTICS ==================== -->
+        <section id="view-diagnostics" class="view-panel hidden">
+          <div class="page-header">
+            <div>
+              <h1>Updates &amp; Diagnostics</h1>
+              <div class="sub">Single desktop auto-updater and channel-scoped redacted diagnostics export.</div>
+            </div>
+          </div>
+
+          <div class="card">
+            <h2>Software Updates</h2>
+            <div class="sub" id="updater-status-text" style="margin-bottom: 10px;">Status: idle</div>
+            <div class="row">
+              <button type="button" class="btn" id="btn-check-updates">Check for Updates</button>
+              <button type="button" class="btn primary hidden" id="btn-download-update">Download &amp; Install</button>
+              <button type="button" class="btn primary hidden" id="btn-quit-install">Quit &amp; Restart to Install</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2>Redacted Diagnostics Export</h2>
+              <select id="select-diag-scope">
+                <option value="all">Scope: All Channels</option>
+                <option value="texting">Scope: Apple Messages</option>
+                <option value="whatsapp">Scope: WhatsApp</option>
+              </select>
+            </div>
+            <p class="sub">Exports sanitized counters, installation metadata, and error codes with zero phone numbers, tokens, or message content.</p>
+            <div class="row" style="margin: 10px 0;">
+              <button type="button" class="btn primary" id="btn-export-diag">Export Redacted Diagnostics</button>
+              <button type="button" class="btn" id="btn-copy-diag" disabled>Copy JSON</button>
+            </div>
+            <div class="sub" id="diag-file-path"></div>
+            <pre id="diag-preview">Click "Export Redacted Diagnostics" to generate a sanitized snapshot.</pre>
+          </div>
+        </section>
+      </main>
+    </div>
+    <script type="module" src="./renderer.js"></script>
+  </body>
+</html>

@@ -1,0 +1,22 @@
+appId: com.mnevie.desktop-connector.smoke
+productName: MnevieConnectorSmoke
+electronVersion: "45.6.0"
+asar: true
+asarUnpack:
+  - "**/*.node"
+directories:
+  output: release-smoke
+files:
+  - dist/**
+  - package.json
+extraResources:
+  - from: ../../packages/channel-texting/dist/native
+    to: native
+extraMetadata:
+  main: dist/main.js
+mac:
+  target: dir
+  identity: null
+win:
+  target: dir
+  signAndEditExecutable: false

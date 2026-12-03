@@ -1,0 +1,10 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "types": [],
+    "outDir": "./dist/ui",
+    "rootDir": "./src/ui"
+  },
+  "include": ["src/ui/renderer.ts", "src/ui/ipc-types.ts"]
+}
