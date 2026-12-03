@@ -53,7 +53,11 @@ export function createTempChatDbPath(prefix = "mnevie-txt-db-"): {
       } catch {
         // ignore if already removed
       }
-      fs.rmSync(dir, { recursive: true, force: true });
+      try {
+        fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      } catch {
+        // ignore transient Windows EBUSY handle release race on temp cleanup
+      }
     },
   };
 }
