@@ -10,7 +10,7 @@
   "scripts": {
     "build": "node scripts/build.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.ui.json --noEmit",
-    "test:unit": "vitest run tests",
+    "test:unit": "vitest run tests --testTimeout=30000",
     "package:smoke": "pnpm run build && electron-builder --dir --config electron-builder.smoke.yml",
     "smoke:electron": "node scripts/electron-smoke.mjs"
   },

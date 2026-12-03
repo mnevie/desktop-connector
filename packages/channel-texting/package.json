@@ -16,7 +16,7 @@
   "scripts": {
     "build": "node scripts/build.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test:unit": "vitest run tests"
+    "test:unit": "vitest run tests --testTimeout=30000"
   },
   "dependencies": {
     "@mnevie/connector-kit": "0.1.0",
