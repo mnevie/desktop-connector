@@ -23,11 +23,11 @@ if (res.status !== 0) {
   process.exit(res.status ?? 1);
 }
 
+const distNativeDir = path.join(distDir, "native");
+fs.mkdirSync(distNativeDir, { recursive: true });
 const swiftHelperSrc = path.join(root, "native", "contacts-helper", "ContactsHelper.swift");
 if (platformKind === "macos" && fs.existsSync(swiftHelperSrc)) {
-  const distNativeDir = path.join(distDir, "native");
   const outBin = path.join(distNativeDir, "mnevie-contacts-helper");
-  fs.mkdirSync(distNativeDir, { recursive: true });
   const swiftRes = spawnSync(
     "swiftc",
     [
