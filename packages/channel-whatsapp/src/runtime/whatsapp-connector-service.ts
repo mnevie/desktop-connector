@@ -933,13 +933,28 @@ export async function startWhatsAppConnectorService(
                 enqueueEventsInOrder(profileEvents);
               });
             }
-            await shell.setState({
-              status: isEffectiveCapturePaused() ? "paused" : "connected",
-              ...(isEffectiveCapturePaused()
-                ? { statusDetail: localCapturePaused ? "user_paused" : "capture_disabled" }
-                : { statusDetail: undefined }),
-              accountLabel: conn.own?.name ?? conn.own?.id,
-            });
+            const updateBlocked = Boolean(runtime?.updateGate.isIngestionPaused());
+            const authBlocked = Boolean(runtime?.isAuthPaused());
+            if (updateBlocked) {
+              await shell.setState({
+                status: "update_required",
+                statusDetail: "connector_too_old",
+                accountLabel: conn.own?.name ?? conn.own?.id,
+              });
+            } else if (authBlocked) {
+              await shell.setState({
+                status: "requires_reconnect",
+                accountLabel: conn.own?.name ?? conn.own?.id,
+              });
+            } else {
+              await shell.setState({
+                status: isEffectiveCapturePaused() ? "paused" : "connected",
+                ...(isEffectiveCapturePaused()
+                  ? { statusDetail: localCapturePaused ? "user_paused" : "capture_disabled" }
+                  : { statusDetail: undefined }),
+                accountLabel: conn.own?.name ?? conn.own?.id,
+              });
+            }
             emitUiState();
             return;
           }
@@ -947,7 +962,11 @@ export async function startWhatsAppConnectorService(
           if (conn.state === "reconnecting") {
             baileysConnected = false;
             prefsStore?.markOfflineIfUnset(new Date(now()).toISOString());
-            if (!isEffectiveCapturePaused()) {
+            if (
+              !isEffectiveCapturePaused() &&
+              !runtime?.isAuthPaused() &&
+              !runtime?.updateGate.isIngestionPaused()
+            ) {
               await shell.setState({ status: "reconnecting" });
             }
             emitUiState();

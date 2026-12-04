@@ -574,7 +574,7 @@ packages:
     engines: {node: '>= 10.0.0'}
 
   '@mnevie/connector-kit@file:vendor/mnevie-connector-kit-0.1.0.tgz':
-    resolution: {integrity: sha512-dmZf6lWEi4ALXOQ963LoNpJwpyoeINoE2hph1yIOScvmxKVnHiMUSIlGxLVnN2YXIiY4frVDpAakUUObUUV3AA==, tarball: file:vendor/mnevie-connector-kit-0.1.0.tgz}
+    resolution: {integrity: sha512-MyM6oQevgEbY6d3MuZjtVLLfnfrIYofFtx22JgkNpu47RgAxRoHPvMXYO1VLURLDNduPNRE15IMYVBkpaS41GA==, tarball: file:vendor/mnevie-connector-kit-0.1.0.tgz}
     version: 0.1.0
     engines: {node: '>=22.12.0'}
 
