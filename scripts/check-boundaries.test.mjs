@@ -82,3 +82,39 @@ test("checkBoundaries allows @mnevie/messaging-connector and rejects legacy @mne
     assert.throws(() => checkBoundaries(dir), /Forbidden private @mnevie package/);
   });
 });
+
+test("checkBoundaries allows @mnevie/connector-core and rejects forbidden imports inside packages/connector-core", () => {
+  withTempWorkspace((dir) => {
+    fs.mkdirSync(path.join(dir, "packages/connector-core/src"), { recursive: true });
+    fs.mkdirSync(path.join(dir, "apps/desktop/src"), { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, "packages/connector-core/src/index.ts"),
+      'import "@mnevie/connector-kit/platform";\nimport "@mnevie/ingestion-protocol";\n',
+    );
+    fs.writeFileSync(
+      path.join(dir, "apps/desktop/src/host.ts"),
+      'import "@mnevie/connector-core";\n',
+    );
+    assert.equal(checkBoundaries(dir).sourceFilesChecked, 2);
+
+    fs.writeFileSync(
+      path.join(dir, "packages/connector-core/src/bad-client.ts"),
+      'import "@mnevie/ingestion-client";\n',
+    );
+    assert.throws(() => checkBoundaries(dir), /Forbidden plugin\/client dependency/);
+    fs.rmSync(path.join(dir, "packages/connector-core/src/bad-client.ts"));
+
+    fs.writeFileSync(
+      path.join(dir, "packages/connector-core/src/bad-channel.ts"),
+      'import "@mnevie/channel-whatsapp";\n',
+    );
+    assert.throws(() => checkBoundaries(dir), /Forbidden plugin\/client dependency/);
+    fs.rmSync(path.join(dir, "packages/connector-core/src/bad-channel.ts"));
+
+    fs.writeFileSync(
+      path.join(dir, "packages/connector-core/src/bad-relative.ts"),
+      'import "../../incoming-whatsapp/src/index.js";\n',
+    );
+    assert.throws(() => checkBoundaries(dir), /Deep cross-package relative import forbidden/);
+  });
+});
