@@ -1,9 +1,10 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import type { ConnectorDirection } from "@mnevie/connector-core/ui";
 import { BrowserWindow, ipcMain } from "electron";
 import type { DesktopHostServiceHandle } from "../runtime/desktop-host-service.js";
-import type { DesktopDiagnosticsScope, DesktopNavView } from "./ipc-types.js";
+import type { DesktopNavView } from "./ipc-types.js";
 
 export const CONTROL_WINDOW_WEB_PREFERENCES = {
   contextIsolation: true,
@@ -64,10 +65,122 @@ export interface BrowserWindowLike {
   };
 }
 
+export interface IpcMainLike {
+  handle(channel: string, listener: (event: unknown, ...args: unknown[]) => unknown): void;
+  removeHandler(channel: string): void;
+}
+
 export interface ControlWindowController {
   open(view?: DesktopNavView): Promise<void>;
   closeForQuit(): void;
   dispose(): void;
+}
+
+function assertNonEmptyString(value: unknown, fieldName: string): string {
+  if (typeof value !== "string" || value.trim().length === 0) {
+    throw new TypeError(`Invalid IPC argument "${fieldName}": expected non-empty string.`);
+  }
+  return value;
+}
+
+function assertDirection(value: unknown): ConnectorDirection {
+  if (value !== "incoming" && value !== "outgoing") {
+    throw new TypeError(`Invalid IPC argument "direction": expected "incoming" or "outgoing".`);
+  }
+  return value;
+}
+
+function assertBoolean(value: unknown, fieldName: string): boolean {
+  if (typeof value !== "boolean") {
+    throw new TypeError(`Invalid IPC argument "${fieldName}": expected boolean.`);
+  }
+  return value;
+}
+
+function assertFilterMode(value: unknown): "opt_out" | "opt_in" {
+  if (value !== "opt_out" && value !== "opt_in") {
+    throw new TypeError(`Invalid IPC argument "mode": expected "opt_out" or "opt_in".`);
+  }
+  return value;
+}
+
+function assertOptionalPlainRecord(
+  value: unknown,
+  fieldName: string,
+): Record<string, unknown> | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new TypeError(`Invalid IPC argument "${fieldName}": expected plain object.`);
+  }
+  return value as Record<string, unknown>;
+}
+
+export function registerControlWindowIpcHandlers(
+  service: DesktopHostServiceHandle,
+  ipc: IpcMainLike = ipcMain,
+): () => void {
+  const registeredChannels: string[] = [];
+  const handle = (channel: string, fn: (...args: unknown[]) => unknown) => {
+    registeredChannels.push(channel);
+    ipc.handle(channel, async (_event, ...args) => fn(...args));
+  };
+
+  handle("mc:get-state", () => service.getUiState());
+  handle("mc:app:check-updates", () => service.checkForUpdates());
+  handle("mc:app:download-update", () => service.downloadAndInstallUpdate());
+  handle("mc:app:quit-install-update", () => service.quitAndInstallUpdate());
+  handle("mc:app:export-diagnostics", (scope) => {
+    const validScope = scope === undefined ? "all" : assertNonEmptyString(scope, "scope");
+    return service.exportDiagnostics(validScope);
+  });
+
+  handle("mc:invoke-action", (direction, connectorId, actionId, payload) => {
+    const validDirection = assertDirection(direction);
+    const validId = assertNonEmptyString(connectorId, "connectorId");
+    const validAction = assertNonEmptyString(actionId, "actionId");
+    const validPayload = assertOptionalPlainRecord(payload, "payload");
+    return service.invokeAction(validDirection, validId, validAction, validPayload);
+  });
+
+  handle("mc:filters:set-mode", (connectorId, mode) => {
+    const validId = assertNonEmptyString(connectorId, "connectorId");
+    const validMode = assertFilterMode(mode);
+    return service.filters.setMode(validId, validMode);
+  });
+
+  handle("mc:filters:toggle-excluded", (connectorId, externalId, excluded) => {
+    const validId = assertNonEmptyString(connectorId, "connectorId");
+    const validExternalId = assertNonEmptyString(externalId, "externalId");
+    const validExcluded = assertBoolean(excluded, "excluded");
+    return service.filters.toggleExcluded(validId, validExternalId, validExcluded);
+  });
+
+  handle("mc:filters:toggle-attachments", (connectorId, externalId, enabled) => {
+    const validId = assertNonEmptyString(connectorId, "connectorId");
+    const validExternalId = assertNonEmptyString(externalId, "externalId");
+    const validEnabled = assertBoolean(enabled, "enabled");
+    return service.filters.toggleAttachments(validId, validExternalId, validEnabled);
+  });
+
+  handle("mc:filters:refresh-chats", (connectorId) => {
+    const validId = assertNonEmptyString(connectorId, "connectorId");
+    return service.filters.refreshChats(validId);
+  });
+
+  handle("mc:routes:set-enabled", (incomingId, outgoingId, enabled) => {
+    const validIncomingId = assertNonEmptyString(incomingId, "incomingId");
+    const validOutgoingId = assertNonEmptyString(outgoingId, "outgoingId");
+    const validEnabled = assertBoolean(enabled, "enabled");
+    return service.routes.setEnabled(validIncomingId, validOutgoingId, validEnabled);
+  });
+
+  return () => {
+    for (const ch of registeredChannels) {
+      ipc.removeHandler(ch);
+    }
+  };
 }
 
 export function createControlWindowController(
@@ -78,177 +191,11 @@ export function createControlWindowController(
   let win: BrowserWindowLike | null = null;
   let quitting = false;
 
-  const requireTexting = () => {
-    if (!service.texting) {
-      throw new Error("Apple Messages driver is unavailable on this platform.");
-    }
-    return service.texting;
-  };
-
-  const requireWhatsApp = () => {
-    if (!service.whatsapp) {
-      throw new Error("WhatsApp driver is unavailable.");
-    }
-    return service.whatsapp;
-  };
-
-  const registeredChannels: string[] = [];
-  const handle = <TArgs extends unknown[]>(channel: string, fn: (...args: TArgs) => unknown) => {
-    registeredChannels.push(channel);
-    ipcMain.handle(channel, async (_event, ...args) => fn(...(args as TArgs)));
-  };
-
-  handle("desktop:get-state", () => service.getUiState());
-  handle("desktop:app:check-updates", () => service.checkForUpdates());
-  handle("desktop:app:download-update", () => service.downloadAndInstallUpdate());
-  handle("desktop:app:quit-install-update", () => service.quitAndInstallUpdate());
-  handle("desktop:app:export-diagnostics", (scope: DesktopDiagnosticsScope) =>
-    service.exportDiagnostics(scope),
-  );
-  handle("desktop:app:open-web-settings", () => service.openWebChannelSettings());
-
-  // Apple Messages
-  handle("desktop:texting:probe-fda", async () => {
-    await requireTexting().probeFullDiskAccess();
-    return service.getUiState();
-  });
-  handle("desktop:texting:open-fda-settings", () => requireTexting().openFullDiskAccessSettings());
-  handle("desktop:texting:request-contacts", async () => {
-    await requireTexting().requestContactsAccess();
-    return service.getUiState();
-  });
-  handle("desktop:texting:open-contacts-settings", () => requireTexting().openContactsSettings());
-  handle("desktop:texting:skip-contacts", async () => {
-    await requireTexting().skipContacts();
-    return service.getUiState();
-  });
-  handle("desktop:texting:sign-in", async () => {
-    await requireTexting().signInMnevie();
-    return service.getUiState();
-  });
-  handle("desktop:texting:takeover-here", async () => {
-    await requireTexting().takeOverHere();
-    return service.getUiState();
-  });
-  handle(
-    "desktop:texting:set-sync-settings",
-    async (input: { mode: "live" | "backfill"; backfillDays?: number }) => {
-      await requireTexting().setSyncSettings(input);
-      return service.getUiState();
-    },
-  );
-  handle("desktop:texting:set-local-filter-mode", async (mode: "opt_out" | "opt_in") => {
-    await requireTexting().setLocalFilterMode(mode);
-    return service.getUiState();
-  });
-  handle(
-    "desktop:texting:toggle-chat-excluded",
-    async (externalId: string, excluded: boolean) => {
-      await requireTexting().toggleChatExcluded(externalId, excluded);
-      return service.getUiState();
-    },
-  );
-  handle(
-    "desktop:texting:toggle-chat-attachments",
-    async (externalId: string, enabled: boolean) => {
-      await requireTexting().toggleChatAttachments(externalId, enabled);
-      return service.getUiState();
-    },
-  );
-  handle("desktop:texting:refresh-chats", async () => {
-    await requireTexting().refreshChats();
-    return service.getUiState();
-  });
-  handle("desktop:texting:refresh-policy", async () => {
-    await requireTexting().refreshPolicy();
-    return service.getUiState();
-  });
-  handle("desktop:texting:pause-capture", async () => {
-    await requireTexting().pauseCapture();
-    return service.getUiState();
-  });
-  handle("desktop:texting:resume-capture", async () => {
-    await requireTexting().resumeCapture();
-    return service.getUiState();
-  });
-  handle("desktop:texting:disconnect-unlink", async () => {
-    await requireTexting().disconnectAndUnlink();
-    return service.getUiState();
-  });
-
-  // WhatsApp
-  handle("desktop:whatsapp:accept-risk", async () => {
-    await requireWhatsApp().acceptRiskDisclosure();
-    return service.getUiState();
-  });
-  handle("desktop:whatsapp:sign-in", async () => {
-    await requireWhatsApp().signInMnevie();
-    return service.getUiState();
-  });
-  handle(
-    "desktop:whatsapp:start-pairing",
-    async (options?: { pairingCodeMode?: boolean }) => {
-      await requireWhatsApp().startBaileys(options);
-      return service.getUiState();
-    },
-  );
-  handle("desktop:whatsapp:request-pairing-code", async (phoneNumber: string) => {
-    const code = await requireWhatsApp().requestPairingCode(phoneNumber);
-    return { code, state: service.getUiState() };
-  });
-  handle("desktop:whatsapp:relink", async () => {
-    await requireWhatsApp().relinkWhatsApp();
-    return service.getUiState();
-  });
-  handle(
-    "desktop:whatsapp:set-sync-settings",
-    async (input: { mode: "live" | "backfill"; backfillDays?: number }) => {
-      await requireWhatsApp().setSyncSettings(input);
-      return service.getUiState();
-    },
-  );
-  handle("desktop:whatsapp:set-local-filter-mode", async (mode: "opt_out" | "opt_in") => {
-    await requireWhatsApp().setLocalFilterMode(mode);
-    return service.getUiState();
-  });
-  handle(
-    "desktop:whatsapp:toggle-chat-excluded",
-    async (externalId: string, excluded: boolean) => {
-      await requireWhatsApp().toggleChatExcluded(externalId, excluded);
-      return service.getUiState();
-    },
-  );
-  handle(
-    "desktop:whatsapp:toggle-chat-attachments",
-    async (externalId: string, enabled: boolean) => {
-      await requireWhatsApp().toggleChatAttachments(externalId, enabled);
-      return service.getUiState();
-    },
-  );
-  handle("desktop:whatsapp:refresh-policy", async () => {
-    await requireWhatsApp().refreshPolicy();
-    return service.getUiState();
-  });
-  handle("desktop:whatsapp:pause-capture", async () => {
-    await requireWhatsApp().pauseCapture();
-    return service.getUiState();
-  });
-  handle("desktop:whatsapp:resume-capture", async () => {
-    await requireWhatsApp().resumeCapture();
-    return service.getUiState();
-  });
-  handle("desktop:whatsapp:disconnect-unlink", async () => {
-    await requireWhatsApp().disconnectAndUnlink();
-    return service.getUiState();
-  });
-  handle("desktop:whatsapp:takeover-here", async () => {
-    await requireWhatsApp().takeOverHere();
-    return service.getUiState();
-  });
+  const disposeIpc = registerControlWindowIpcHandlers(service);
 
   const unsubState = service.onStateChanged((state) => {
     if (win && !win.isDestroyed()) {
-      win.webContents.send("desktop:state", state);
+      win.webContents.send("mc:state", state);
     }
   });
 
@@ -289,9 +236,9 @@ export function createControlWindowController(
     }
     win.show();
     win.focus();
-    win.webContents.send("desktop:state", service.getUiState());
+    win.webContents.send("mc:state", service.getUiState());
     if (view) {
-      win.webContents.send("desktop:navigate-view", view);
+      win.webContents.send("mc:navigate-view", view);
     }
   };
 
@@ -305,9 +252,7 @@ export function createControlWindowController(
     },
     dispose: () => {
       unsubState();
-      for (const ch of registeredChannels) {
-        ipcMain.removeHandler(ch);
-      }
+      disposeIpc();
       quitting = true;
       if (win && !win.isDestroyed()) {
         win.close();

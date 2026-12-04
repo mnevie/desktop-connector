@@ -47,3 +47,9 @@ if (fs.existsSync(srcAssetsDir)) {
     }
   }
 }
+
+const srcConfigPath = path.join(root, "connectors.config.json");
+if (!fs.existsSync(srcConfigPath)) {
+  throw new Error(`Missing required connector config: ${srcConfigPath}`);
+}
+fs.copyFileSync(srcConfigPath, path.join(distDir, "connectors.config.json"));

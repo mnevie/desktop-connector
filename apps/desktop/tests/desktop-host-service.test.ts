@@ -2,7 +2,25 @@ import fs from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
+import type {
+  ConnectorAppConfig,
+  ConnectorPluginContext,
+  IncomingConnectorInstance,
+  IncomingConnectorPlugin,
+  NormalizedIncomingEvent,
+  OutgoingConnectorInstance,
+  OutgoingConnectorPlugin,
+  OutgoingSourceRegistration,
+} from "@mnevie/connector-core";
+import type {
+  ConnectorActionResult,
+  ConnectorSnapshot,
+  IncomingFilterState,
+} from "@mnevie/connector-core/ui";
+import {
+  buildSanitizedDiagnosticsSnapshot,
+  type SanitizedDiagnosticsSnapshot,
+} from "@mnevie/connector-kit/diagnostics";
 import {
   createDirectoryAppPaths,
   createInMemorySecretStore,
@@ -10,43 +28,24 @@ import {
   type PlatformAdapters,
   type PlatformKind,
 } from "@mnevie/connector-kit/platform";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type {
+  AppUiState,
+  DesktopNavView,
+  MessagingConnectorBridge,
+} from "../src/ui/ipc-types.js";
 import {
   DEFAULT_DESKTOP_UPDATE_FEED_URL,
   DESKTOP_CONNECTOR_APP_ID,
   DESKTOP_CONNECTOR_APP_NAME,
+  resolveConnectorsConfigPath,
   startDesktopHostService,
 } from "../src/runtime/desktop-host-service.js";
-import { CONTROL_WINDOW_WEB_PREFERENCES } from "../src/ui/control-window.js";
-
-function createNoopWorkerTransport() {
-  const listeners = new Set<(message: unknown) => void>();
-  return {
-    postMessage: (message: unknown) => {
-      const req = message as { type?: string; requestId?: string };
-      if (req && typeof req.requestId === "string") {
-        queueMicrotask(() => {
-          for (const listener of listeners) {
-            listener({
-              type: "rpc_result",
-              requestId: req.requestId,
-              ok: true,
-              result: req.type === "ping" ? { pong: true } : undefined,
-            });
-          }
-        });
-      }
-    },
-    onMessage: (listener: (message: unknown) => void) => {
-      listeners.add(listener);
-      queueMicrotask(() => listener({ type: "ready" }));
-      return () => {
-        listeners.delete(listener);
-      };
-    },
-    onExit: () => () => {},
-    kill: () => true,
-  };
-}
+import {
+  CONTROL_WINDOW_WEB_PREFERENCES,
+  registerControlWindowIpcHandlers,
+  type IpcMainLike,
+} from "../src/ui/control-window.js";
 
 function createTestHostAdapters(
   baseDir: string,
@@ -105,13 +104,219 @@ function createTestHostAdapters(
   };
 }
 
+function createFakeIncomingPlugin(options: {
+  id: string;
+  displayName: string;
+  platforms?: readonly PlatformKind[];
+  lifecycleLog?: string[];
+}): IncomingConnectorPlugin<{ customSetting?: string }> {
+  return {
+    manifest: {
+      apiVersion: "1.0",
+      id: options.id,
+      direction: "incoming",
+      displayName: options.displayName,
+      subtitle: `Synthetic ${options.displayName} incoming source`,
+      platforms: options.platforms ?? ["macos", "windows"],
+      capabilities: {
+        chatFilters: true,
+        attachments: true,
+        diagnostics: true,
+      },
+      configSchema: { type: "object" },
+    },
+    async create(ctx: ConnectorPluginContext<{ customSetting?: string }>): Promise<IncomingConnectorInstance> {
+      const stateListeners = new Set<(snap: ConnectorSnapshot) => void>();
+      const eventListeners = new Set<(events: readonly NormalizedIncomingEvent[]) => void | Promise<void>>();
+      let status: ConnectorSnapshot["status"] = "connected";
+      let filterState: IncomingFilterState = {
+        filterMode: "opt_out",
+        includedCount: 1,
+        excludedCount: 0,
+        chats: [
+          {
+            externalId: "chat-1",
+            displayName: "Demo Chat",
+            isGroup: false,
+            excluded: false,
+            attachmentsEnabled: false,
+          },
+        ],
+      };
+
+      const buildSnapshot = (): ConnectorSnapshot => ({
+        status,
+        statusLabel: status === "paused" ? "Paused" : "Connected",
+        queuedEvents: 0,
+        uiView: {
+          overviewCard: {
+            metrics: [{ label: "Setting", value: ctx.config.customSetting ?? "default" }],
+            primaryAction: {
+              actionId: status === "paused" ? "resume" : "pause",
+              label: status === "paused" ? "Resume" : "Pause",
+            },
+          },
+          sections: [
+            {
+              id: "main",
+              title: options.displayName,
+              blocks: [{ type: "metrics", items: [{ label: "Dir", value: ctx.paths.baseDir }] }],
+            },
+          ],
+        },
+      });
+
+      const emit = () => {
+        const snap = buildSnapshot();
+        for (const listener of stateListeners) listener(snap);
+      };
+
+      return {
+        async start() {
+          options.lifecycleLog?.push(`start:${options.id}`);
+        },
+        async stop() {
+          options.lifecycleLog?.push(`stop:${options.id}`);
+        },
+        getSnapshot: buildSnapshot,
+        onStateChanged(listener) {
+          stateListeners.add(listener);
+          return () => stateListeners.delete(listener);
+        },
+        onEvents(listener) {
+          eventListeners.add(listener);
+          return () => eventListeners.delete(listener);
+        },
+        async invokeAction(actionId: string): Promise<ConnectorActionResult> {
+          if (actionId === "pause") {
+            status = "paused";
+            emit();
+            return { ok: true };
+          }
+          if (actionId === "resume") {
+            status = "connected";
+            emit();
+            return { ok: true };
+          }
+          return { ok: false, errorCode: "unknown_action", errorMessage: `Unknown action ${actionId}` };
+        },
+        filters: {
+          getFilterState: () => filterState,
+          async setFilterMode(mode) {
+            filterState = { ...filterState, filterMode: mode };
+            emit();
+          },
+          async toggleChatExcluded(externalId, excluded) {
+            const chats = filterState.chats.map((c) =>
+              c.externalId === externalId ? { ...c, excluded } : c,
+            );
+            filterState = {
+              ...filterState,
+              chats,
+              includedCount: chats.filter((c) => !c.excluded).length,
+              excludedCount: chats.filter((c) => c.excluded).length,
+            };
+            emit();
+          },
+          async toggleChatAttachments(externalId, enabled) {
+            const chats = filterState.chats.map((c) =>
+              c.externalId === externalId ? { ...c, attachmentsEnabled: enabled } : c,
+            );
+            filterState = { ...filterState, chats };
+            emit();
+          },
+          async refreshChats() {
+            emit();
+          },
+        },
+        async exportDiagnostics(): Promise<SanitizedDiagnosticsSnapshot> {
+          return buildSanitizedDiagnosticsSnapshot({
+            appId: `test-${options.id}`,
+            clientVersion: ctx.appVersion,
+            status: "connected",
+            counters: {},
+          });
+        },
+      };
+    },
+  };
+}
+
+function createFakeOutgoingPlugin(options: {
+  id: string;
+  displayName: string;
+  lifecycleLog?: string[];
+  registeredSources?: OutgoingSourceRegistration[];
+}): OutgoingConnectorPlugin {
+  return {
+    manifest: {
+      apiVersion: "1.0",
+      id: options.id,
+      direction: "outgoing",
+      displayName: options.displayName,
+      subtitle: `Synthetic ${options.displayName} outgoing sink`,
+      platforms: ["macos", "windows"],
+      capabilities: {
+        diagnostics: true,
+        perSourceInstallations: true,
+      },
+      configSchema: { type: "object" },
+    },
+    async create(ctx: ConnectorPluginContext): Promise<OutgoingConnectorInstance> {
+      const stateListeners = new Set<(snap: ConnectorSnapshot) => void>();
+      const buildSnapshot = (): ConnectorSnapshot => ({
+        status: "connected",
+        statusLabel: "Connected",
+        queuedEvents: 0,
+        uiView: {
+          overviewCard: {
+            metrics: [{ label: "Sources", value: String(options.registeredSources?.length ?? 0) }],
+          },
+          sections: [],
+        },
+      });
+      return {
+        async registerSource(source) {
+          options.lifecycleLog?.push(`registerSource:${source.id}`);
+          options.registeredSources?.push(source);
+        },
+        async start() {
+          options.lifecycleLog?.push(`start:${options.id}`);
+        },
+        async stop() {
+          options.lifecycleLog?.push(`stop:${options.id}`);
+        },
+        async ingest() {},
+        getSnapshot: buildSnapshot,
+        onStateChanged(listener) {
+          stateListeners.add(listener);
+          return () => stateListeners.delete(listener);
+        },
+        async invokeAction(actionId) {
+          if (actionId === "ping") {
+            return { ok: true, data: { pong: true } };
+          }
+          return { ok: false, errorCode: "unknown_action" };
+        },
+        async exportDiagnostics(): Promise<SanitizedDiagnosticsSnapshot> {
+          return buildSanitizedDiagnosticsSnapshot({
+            appId: `test-${options.id}`,
+            clientVersion: ctx.appVersion,
+            status: "connected",
+            counters: {},
+          });
+        },
+      };
+    },
+  };
+}
+
 describe("DesktopHostService", () => {
   const tempDirs: string[] = [];
 
   afterEach(() => {
     while (tempDirs.length > 0) {
-      const dir = tempDirs.pop()!;
-      fs.rmSync(dir, { recursive: true, force: true });
+      fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
     }
   });
 
@@ -121,22 +326,25 @@ describe("DesktopHostService", () => {
     return dir;
   }
 
-  it("enables both Apple Messages and WhatsApp on macOS with isolated channel dirs", async () => {
-    const dir = makeTempDir();
-    const { adapters, trayMenus } = createTestHostAdapters(dir, "macos");
-    const host = await startDesktopHostService({
-      userDataDir: dir,
+  it("loads packaged connectors.config.json and gates macOS-only Apple Messages on Windows", async () => {
+    expect(fs.existsSync(resolveConnectorsConfigPath())).toBe(true);
+
+    const macDir = makeTempDir();
+    const { adapters: macAdapters, trayMenus } = createTestHostAdapters(macDir, "macos");
+    const macHost = await startDesktopHostService({
+      userDataDir: macDir,
       platformKind: "macos",
-      adapters,
-      textingSecretStore: createInMemorySecretStore(),
-      whatsappSecretStore: createInMemorySecretStore(),
-      textingOptions: { autoStartSync: false, watchChatDb: false },
-      whatsappOptions: { autoStartWorker: false, createWorkerTransport: createNoopWorkerTransport },
+      adapters: macAdapters,
+      secretStoreFactory: () => createInMemorySecretStore(),
+      pluginConfigOverrides: {
+        "apple-messages": { autoStartSync: false, watchChatDb: false },
+        whatsapp: { autoStartWorker: false },
+      },
     });
 
     try {
-      expect(host.acquired).toBe(true);
-      const state = host.getUiState();
+      expect(macHost.acquired).toBe(true);
+      const state = macHost.getUiState();
       expect(state.appName).toBe("Messaging Connector");
       expect(DESKTOP_CONNECTOR_APP_NAME).toBe("Messaging Connector");
       expect(DESKTOP_CONNECTOR_APP_ID).toBe("com.mnevie.messaging-connector");
@@ -144,99 +352,1121 @@ describe("DesktopHostService", () => {
         "https://github.com/mnevie/messaging-connector/releases/latest/download",
       );
       expect(state.platform).toBe("macos");
-      expect(state.texting.available).toBe(true);
-      expect(state.texting.state).not.toBeNull();
-      expect(state.whatsapp.available).toBe(true);
-      expect(state.whatsapp.state).not.toBeNull();
+      expect(state.incoming.map((s) => s.manifest.id)).toEqual(["apple-messages", "whatsapp"]);
+      expect(state.outgoing.map((s) => s.manifest.id)).toEqual(["mnevie"]);
+      expect(state.incoming.every((s) => s.available && s.snapshot !== null)).toBe(true);
+      expect(state.outgoing[0]!.available).toBe(true);
 
-      expect(fs.existsSync(path.join(dir, "channels", "texting"))).toBe(true);
-      expect(fs.existsSync(path.join(dir, "channels", "whatsapp"))).toBe(true);
+      expect(fs.existsSync(path.join(macDir, "incoming", "apple-messages"))).toBe(true);
+      expect(fs.existsSync(path.join(macDir, "incoming", "whatsapp"))).toBe(true);
+      expect(fs.existsSync(path.join(macDir, "outgoing", "mnevie"))).toBe(true);
       expect(trayMenus.length).toBeGreaterThan(0);
     } finally {
-      await host.stop();
+      await macHost.stop();
     }
-  });
 
-  it("disables Apple Messages on Windows while keeping WhatsApp active", async () => {
-    const dir = makeTempDir();
-    const { adapters } = createTestHostAdapters(dir, "windows");
-    const host = await startDesktopHostService({
-      userDataDir: dir,
+    const winDir = makeTempDir();
+    const { adapters: winAdapters } = createTestHostAdapters(winDir, "windows");
+    const winHost = await startDesktopHostService({
+      userDataDir: winDir,
       platformKind: "windows",
-      adapters,
-      whatsappSecretStore: createInMemorySecretStore(),
-      whatsappOptions: { autoStartWorker: false, createWorkerTransport: createNoopWorkerTransport },
+      adapters: winAdapters,
+      secretStoreFactory: () => createInMemorySecretStore(),
+      pluginConfigOverrides: {
+        whatsapp: { autoStartWorker: false },
+      },
     });
 
     try {
-      const state = host.getUiState();
-      expect(state.platform).toBe("windows");
-      expect(state.texting.available).toBe(false);
-      expect(state.texting.state).toBeNull();
-      expect(state.texting.unavailableReason).toMatch(/macOS/i);
-      expect(state.whatsapp.available).toBe(true);
-      expect(state.whatsapp.state).not.toBeNull();
+      const winState = winHost.getUiState();
+      expect(winState.platform).toBe("windows");
+      const appleSlot = winState.incoming.find((s) => s.manifest.id === "apple-messages")!;
+      const waSlot = winState.incoming.find((s) => s.manifest.id === "whatsapp")!;
+      expect(appleSlot.available).toBe(false);
+      expect(appleSlot.snapshot).toBeNull();
+      expect(appleSlot.unavailableReason).toMatch(/macos/i);
+      expect(waSlot.available).toBe(true);
+      expect(waSlot.snapshot).not.toBeNull();
     } finally {
-      await host.stop();
+      await winHost.stop();
     }
   });
 
-  it("keeps pause, localFilterMode, and disconnect isolated per channel", async () => {
+  it("loads arbitrary plugins from config in strict startup/shutdown order with generic IPC & diagnostics", async () => {
     const dir = makeTempDir();
     const { adapters } = createTestHostAdapters(dir, "macos");
+    const lifecycleLog: string[] = [];
+    const registeredSources: OutgoingSourceRegistration[] = [];
+
+    const connectorsConfig: ConnectorAppConfig = {
+      incoming: [
+        {
+          id: "source-a",
+          package: "@mnevie/fake-source-a",
+          enabled: true,
+          config: { customSetting: "alpha" },
+        },
+        {
+          id: "source-b",
+          package: "@mnevie/fake-source-b",
+          enabled: true,
+          config: { customSetting: "beta" },
+        },
+      ],
+      outgoing: [
+        {
+          id: "sink-x",
+          package: "@mnevie/fake-sink-x",
+          enabled: true,
+          config: {},
+        },
+      ],
+      routes: [
+        { incomingId: "source-a", outgoingId: "sink-x", enabled: true },
+        { incomingId: "source-b", outgoingId: "sink-x", enabled: false },
+      ],
+    };
+
     const host = await startDesktopHostService({
       userDataDir: dir,
       platformKind: "macos",
       adapters,
-      textingSecretStore: createInMemorySecretStore(),
-      whatsappSecretStore: createInMemorySecretStore(),
-      textingOptions: { autoStartSync: false, watchChatDb: false },
-      whatsappOptions: { autoStartWorker: false, createWorkerTransport: createNoopWorkerTransport },
+      connectorsConfig,
+      secretStoreFactory: () => createInMemorySecretStore(),
+      pluginOverrides: {
+        "@mnevie/fake-source-a": createFakeIncomingPlugin({
+          id: "source-a",
+          displayName: "Source A",
+          lifecycleLog,
+        }),
+        "@mnevie/fake-source-b": createFakeIncomingPlugin({
+          id: "source-b",
+          displayName: "Source B",
+          lifecycleLog,
+        }),
+        "@mnevie/fake-sink-x": createFakeOutgoingPlugin({
+          id: "sink-x",
+          displayName: "Sink X",
+          lifecycleLog,
+          registeredSources,
+        }),
+      },
     });
 
     try {
-      await host.whatsapp!.pauseCapture();
-      await host.texting!.setLocalFilterMode("opt_in");
-      await host.whatsapp!.setLocalFilterMode("opt_out");
+      // Boot order: registerSource for each incoming -> start outgoing -> start incoming
+      expect(lifecycleLog).toEqual([
+        "registerSource:source-a",
+        "registerSource:source-b",
+        "start:sink-x",
+        "start:source-a",
+        "start:source-b",
+      ]);
+      expect(registeredSources.map((s) => s.id)).toEqual(["source-a", "source-b"]);
+
+      // Generic invokeAction & filters isolation
+      await host.invokeAction("incoming", "source-a", "pause");
+      await host.filters.setMode("source-a", "opt_in");
+      await host.filters.toggleExcluded("source-b", "chat-1", true);
+      await host.routes.setEnabled("source-b", "sink-x", true);
 
       const state = host.getUiState();
-      expect(state.whatsapp.state!.syncSettings.localCapturePaused).toBe(true);
-      expect(state.texting.state!.syncSettings.localCapturePaused).toBe(false);
-      expect(state.texting.state!.localFilterMode).toBe("opt_in");
-      expect(state.whatsapp.state!.localFilterMode).toBe("opt_out");
-    } finally {
-      await host.stop();
-    }
-  });
+      const slotA = state.incoming.find((s) => s.manifest.id === "source-a")!;
+      const slotB = state.incoming.find((s) => s.manifest.id === "source-b")!;
+      expect(slotA.snapshot!.status).toBe("paused");
+      expect(slotB.snapshot!.status).toBe("connected");
+      expect(slotA.filterState!.filterMode).toBe("opt_in");
+      expect(slotB.filterState!.excludedCount).toBe(1);
+      expect(state.routes.find((r) => r.incomingId === "source-b")!.enabled).toBe(true);
 
-  it("exports redacted diagnostics for all, texting, or whatsapp scopes", async () => {
-    const dir = makeTempDir();
-    const { adapters } = createTestHostAdapters(dir, "macos");
-    const host = await startDesktopHostService({
-      userDataDir: dir,
-      platformKind: "macos",
-      adapters,
-      textingSecretStore: createInMemorySecretStore(),
-      whatsappSecretStore: createInMemorySecretStore(),
-      textingOptions: { autoStartSync: false, watchChatDb: false },
-      whatsappOptions: { autoStartWorker: false, createWorkerTransport: createNoopWorkerTransport },
-    });
-
-    try {
+      // Dynamic diagnostics scopes
       const allDiag = await host.exportDiagnostics("all");
       expect(fs.existsSync(allDiag.filePath)).toBe(true);
-      expect(allDiag.snapshot.channels.texting).toBeDefined();
-      expect(allDiag.snapshot.channels.whatsapp).toBeDefined();
+      expect(Object.keys(allDiag.snapshot.incoming).sort()).toEqual(["source-a", "source-b"]);
+      expect(Object.keys(allDiag.snapshot.outgoing)).toEqual(["sink-x"]);
 
-      const waOnly = await host.exportDiagnostics("whatsapp");
-      expect(waOnly.snapshot.channels.texting).toBeUndefined();
-      expect(waOnly.snapshot.channels.whatsapp).toBeDefined();
+      const oneDiag = await host.exportDiagnostics("incoming:source-a");
+      expect(Object.keys(oneDiag.snapshot.incoming)).toEqual(["source-a"]);
+      expect(Object.keys(oneDiag.snapshot.outgoing)).toEqual([]);
+
+      // Generic IPC handler validation & dispatch
+      const handlers = new Map<string, (event: unknown, ...args: unknown[]) => unknown>();
+      const fakeIpc: IpcMainLike = {
+        handle: (channel, listener) => {
+          handlers.set(channel, listener);
+        },
+        removeHandler: (channel) => {
+          handlers.delete(channel);
+        },
+      };
+      const disposeIpc = registerControlWindowIpcHandlers(host, fakeIpc);
+      try {
+        const pong = await handlers.get("mc:invoke-action")!(
+          {},
+          "outgoing",
+          "sink-x",
+          "ping",
+        );
+        expect(pong).toEqual({ ok: true, data: { pong: true } });
+
+        await expect(
+          handlers.get("mc:invoke-action")!({}, "invalid-dir", "sink-x", "ping"),
+        ).rejects.toThrow(/Invalid IPC argument "direction"/);
+
+        await expect(
+          handlers.get("mc:routes:set-enabled")!({}, "source-a", "sink-x", "not-bool"),
+        ).rejects.toThrow(/Invalid IPC argument "enabled"/);
+
+        await expect(
+          handlers.get("mc:invoke-action")!({}, "outgoing", "sink-x", "ping", ["bad-array"]),
+        ).rejects.toThrow(/Invalid IPC argument "payload"/);
+
+        await expect(
+          handlers.get("mc:invoke-action")!({}, "outgoing", "sink-x", "ping", null),
+        ).rejects.toThrow(/Invalid IPC argument "payload"/);
+
+        await expect(
+          handlers.get("mc:filters:set-mode")!({}, "source-a", "invalid_mode"),
+        ).rejects.toThrow(/Invalid IPC argument "mode"/);
+
+        await expect(
+          handlers.get("mc:filters:toggle-excluded")!({}, "source-a", "chat-1", "yes"),
+        ).rejects.toThrow(/Invalid IPC argument "excluded"/);
+
+        await expect(
+          handlers.get("mc:app:export-diagnostics")!({}, "   "),
+        ).rejects.toThrow(/Invalid IPC argument "scope"/);
+      } finally {
+        disposeIpc();
+      }
+      expect(handlers.size).toBe(0);
+    } finally {
+      lifecycleLog.length = 0;
+      await host.stop();
+    }
+
+    // Shutdown order: stop incoming first, then outgoing
+    const sinkStopIndex = lifecycleLog.indexOf("stop:sink-x");
+    expect(sinkStopIndex).toBeGreaterThan(lifecycleLog.indexOf("stop:source-a"));
+    expect(sinkStopIndex).toBeGreaterThan(lifecycleLog.indexOf("stop:source-b"));
+  });
+
+  it("merges connectors.user.json with pluginConfigOverrides, validates diagnostics/action errors, and bounds hanging/rejecting stop()", async () => {
+    const dir = makeTempDir();
+    const { adapters } = createTestHostAdapters(dir, "macos");
+    let lockReleased = false;
+    adapters.acquireSingleInstanceLock = () => ({
+      acquired: true,
+      release: () => {
+        lockReleased = true;
+      },
+    });
+
+    fs.writeFileSync(
+      path.join(dir, "connectors.user.json"),
+      JSON.stringify({
+        incoming: [
+          {
+            id: "hang-src",
+            config: {
+              nested: { fromUser: true, shared: "user" },
+              onlyUser: "u",
+            },
+          },
+        ],
+      }),
+    );
+
+    let capturedConfig: Record<string, unknown> | null = null;
+    let outgoingStopped = false;
+
+    const host = await startDesktopHostService({
+      userDataDir: dir,
+      platformKind: "macos",
+      adapters,
+      shutdownTimeoutMs: 80,
+      secretStoreFactory: () => createInMemorySecretStore(),
+      connectorsConfig: {
+        incoming: [
+          {
+            id: "hang-src",
+            package: "@mnevie/fake-hang-src",
+            enabled: true,
+            config: { nested: { fromBase: true, shared: "base" } },
+          },
+          {
+            id: "rej-src",
+            package: "@mnevie/fake-rej-src",
+            enabled: true,
+            config: {},
+          },
+        ],
+        outgoing: [
+          {
+            id: "sink-z",
+            package: "@mnevie/fake-sink-z",
+            enabled: true,
+            config: {},
+          },
+        ],
+        routes: [],
+      },
+      pluginConfigOverrides: {
+        "hang-src": { nested: { shared: "override" }, onlyOverride: "o" },
+      },
+      pluginOverrides: {
+        "@mnevie/fake-hang-src": {
+          manifest: {
+            apiVersion: "1.0",
+            id: "hang-src",
+            direction: "incoming",
+            displayName: "Hang Src",
+            subtitle: "Hang",
+            platforms: ["macos"],
+            capabilities: { diagnostics: true },
+            configSchema: { type: "object" },
+            defaultConfig: { fromDefault: true, nested: { shared: "default" } },
+          },
+          async create(ctx: ConnectorPluginContext) {
+            capturedConfig = ctx.config;
+            return {
+              async start() {},
+              stop: () => new Promise<void>(() => {}),
+              getSnapshot: () => ({
+                status: "connected",
+                statusLabel: "Connected",
+                uiView: { overviewCard: { metrics: [] }, sections: [] },
+              }),
+              onStateChanged: () => () => {},
+              onEvents: () => () => {},
+              invokeAction: async () => ({ ok: false, errorCode: "unknown_action" }),
+              exportDiagnostics: async () =>
+                buildSanitizedDiagnosticsSnapshot({
+                  appId: "test-hang-src",
+                  clientVersion: ctx.appVersion,
+                  status: "connected",
+                  counters: {},
+                }),
+            };
+          },
+        },
+        "@mnevie/fake-rej-src": {
+          manifest: {
+            apiVersion: "1.0",
+            id: "rej-src",
+            direction: "incoming",
+            displayName: "Rej Src",
+            subtitle: "Rej",
+            platforms: ["macos"],
+            capabilities: { diagnostics: true },
+            configSchema: { type: "object" },
+          },
+          async create() {
+            return {
+              async start() {},
+              async stop() {
+                throw new Error("async_stop_failure");
+              },
+              getSnapshot: () => ({
+                status: "connected",
+                statusLabel: "Connected",
+                uiView: { overviewCard: { metrics: [] }, sections: [] },
+              }),
+              onStateChanged: () => () => {},
+              onEvents: () => () => {},
+              invokeAction: async () => ({ ok: false, errorCode: "unknown_action" }),
+            };
+          },
+        },
+        "@mnevie/fake-sink-z": {
+          manifest: {
+            apiVersion: "1.0",
+            id: "sink-z",
+            direction: "outgoing",
+            displayName: "Sink Z",
+            subtitle: "Sink",
+            platforms: ["macos"],
+            capabilities: { diagnostics: true },
+            configSchema: { type: "object" },
+          },
+          async create(ctx: ConnectorPluginContext) {
+            return {
+              async start() {},
+              async stop() {
+                outgoingStopped = true;
+              },
+              async ingest() {},
+              getSnapshot: () => ({
+                status: "connected",
+                statusLabel: "Connected",
+                uiView: { overviewCard: { metrics: [] }, sections: [] },
+              }),
+              onStateChanged: () => () => {},
+              invokeAction: async () => ({ ok: false, errorCode: "unknown_action" }),
+              exportDiagnostics: async () =>
+                buildSanitizedDiagnosticsSnapshot({
+                  appId: "test-sink-z",
+                  clientVersion: ctx.appVersion,
+                  status: "connected",
+                  counters: {},
+                }),
+            };
+          },
+        },
+      },
+    });
+
+    try {
+      expect(capturedConfig).toEqual({
+        fromDefault: true,
+        nested: { fromBase: true, fromUser: true, shared: "override" },
+        onlyUser: "u",
+        onlyOverride: "o",
+      });
+
+      const missingConn = await host.invokeAction("incoming", "does-not-exist", "pause");
+      expect(missingConn).toMatchObject({ ok: false, errorCode: "connector_unavailable" });
+
+      const unknownAct = await host.invokeAction("outgoing", "sink-z", "bogus");
+      expect(unknownAct).toMatchObject({ ok: false, errorCode: "unknown_action" });
+
+      const outDiag = await host.exportDiagnostics("outgoing:sink-z");
+      expect(Object.keys(outDiag.snapshot.outgoing)).toEqual(["sink-z"]);
+      expect(Object.keys(outDiag.snapshot.incoming)).toEqual([]);
+
+      await expect(host.exportDiagnostics("incoming:rej-src")).rejects.toThrow(
+        /Diagnostics unavailable/,
+      );
+      await expect(host.exportDiagnostics("bogus-scope")).rejects.toThrow(
+        /Unsupported diagnostics scope/,
+      );
+    } finally {
+      const t0 = Date.now();
+      await host.stop();
+      expect(Date.now() - t0).toBeLessThan(1_000);
+    }
+
+    expect(outgoingStopped).toBe(true);
+    expect(lockReleased).toBe(true);
+  });
+
+  it("isolates synchronous throws in plugin stop() and completes router flush, outgoing stop, and lock release", async () => {
+    const dir = makeTempDir();
+    const { adapters } = createTestHostAdapters(dir, "macos");
+    let lockReleased = false;
+    adapters.acquireSingleInstanceLock = () => ({
+      acquired: true,
+      release: () => {
+        lockReleased = true;
+      },
+    });
+
+    let outgoingStopped = false;
+
+    const host = await startDesktopHostService({
+      userDataDir: dir,
+      platformKind: "macos",
+      adapters,
+      secretStoreFactory: () => createInMemorySecretStore(),
+      connectorsConfig: {
+        incoming: [
+          {
+            id: "sync-throw-in",
+            package: "@mnevie/fake-sync-throw-in",
+            enabled: true,
+            config: {},
+          },
+        ],
+        outgoing: [
+          {
+            id: "ok-out",
+            package: "@mnevie/fake-ok-out",
+            enabled: true,
+            config: {},
+          },
+          {
+            id: "sync-throw-out",
+            package: "@mnevie/fake-sync-throw-out",
+            enabled: true,
+            config: {},
+          },
+        ],
+        routes: [],
+      },
+      pluginOverrides: {
+        "@mnevie/fake-sync-throw-in": {
+          manifest: {
+            apiVersion: "1.0",
+            id: "sync-throw-in",
+            direction: "incoming",
+            displayName: "Sync Throw In",
+            subtitle: "In",
+            platforms: ["macos"],
+            capabilities: {},
+            configSchema: { type: "object" },
+          },
+          async create() {
+            return {
+              async start() {},
+              stop() {
+                throw new Error("sync_stop_throw_in");
+              },
+              getSnapshot: () => ({
+                status: "connected",
+                statusLabel: "Connected",
+                uiView: { overviewCard: { metrics: [] }, sections: [] },
+              }),
+              onStateChanged: () => () => {},
+              onEvents: () => () => {},
+              invokeAction: async () => ({ ok: false, errorCode: "unknown_action" }),
+            };
+          },
+        },
+        "@mnevie/fake-ok-out": {
+          manifest: {
+            apiVersion: "1.0",
+            id: "ok-out",
+            direction: "outgoing",
+            displayName: "OK Out",
+            subtitle: "Out",
+            platforms: ["macos"],
+            capabilities: {},
+            configSchema: { type: "object" },
+          },
+          async create() {
+            return {
+              async start() {},
+              async stop() {
+                outgoingStopped = true;
+              },
+              async ingest() {},
+              getSnapshot: () => ({
+                status: "connected",
+                statusLabel: "Connected",
+                uiView: { overviewCard: { metrics: [] }, sections: [] },
+              }),
+              onStateChanged: () => () => {},
+              invokeAction: async () => ({ ok: false, errorCode: "unknown_action" }),
+            };
+          },
+        },
+        "@mnevie/fake-sync-throw-out": {
+          manifest: {
+            apiVersion: "1.0",
+            id: "sync-throw-out",
+            direction: "outgoing",
+            displayName: "Sync Throw Out",
+            subtitle: "Out",
+            platforms: ["macos"],
+            capabilities: {},
+            configSchema: { type: "object" },
+          },
+          async create() {
+            return {
+              async start() {},
+              stop() {
+                throw new Error("sync_stop_throw_out");
+              },
+              async ingest() {},
+              getSnapshot: () => ({
+                status: "connected",
+                statusLabel: "Connected",
+                uiView: { overviewCard: { metrics: [] }, sections: [] },
+              }),
+              onStateChanged: () => () => {},
+              invokeAction: async () => ({ ok: false, errorCode: "unknown_action" }),
+            };
+          },
+        },
+      },
+    });
+
+    await expect(host.stop()).resolves.toBeUndefined();
+    expect(outgoingStopped).toBe(true);
+    expect(lockReleased).toBe(true);
+  });
+
+  it("marks slots unavailable and unregisters from router when plugin start() throws", async () => {
+    const dir = makeTempDir();
+    const { adapters } = createTestHostAdapters(dir, "macos");
+    let failedInCleanupStop = false;
+    let failedOutCleanupStop = false;
+    let failedOutIngestCalled = false;
+    let healthyOutIngestCount = 0;
+
+    let failedInEmitter: ((events: readonly NormalizedIncomingEvent[]) => void | Promise<void>) | null =
+      null;
+    let healthyInEmitter: ((events: readonly NormalizedIncomingEvent[]) => void | Promise<void>) | null =
+      null;
+
+    const host = await startDesktopHostService({
+      userDataDir: dir,
+      platformKind: "macos",
+      adapters,
+      secretStoreFactory: () => createInMemorySecretStore(),
+      connectorsConfig: {
+        incoming: [
+          { id: "boom-in", package: "@mnevie/fake-boom-in", enabled: true, config: {} },
+          { id: "ok-in", package: "@mnevie/fake-ok-in", enabled: true, config: {} },
+        ],
+        outgoing: [
+          { id: "boom-out", package: "@mnevie/fake-boom-out", enabled: true, config: {} },
+          { id: "ok-out", package: "@mnevie/fake-ok-out", enabled: true, config: {} },
+        ],
+        routes: [
+          { incomingId: "boom-in", outgoingId: "ok-out", enabled: true },
+          { incomingId: "ok-in", outgoingId: "boom-out", enabled: true },
+          { incomingId: "ok-in", outgoingId: "ok-out", enabled: true },
+        ],
+      },
+      pluginOverrides: {
+        "@mnevie/fake-boom-in": {
+          manifest: {
+            apiVersion: "1.0",
+            id: "boom-in",
+            direction: "incoming",
+            displayName: "Boom In",
+            subtitle: "Boom",
+            platforms: ["macos"],
+            capabilities: {},
+            configSchema: { type: "object" },
+          },
+          async create() {
+            return {
+              async start() {
+                throw new Error("boom_incoming_start");
+              },
+              async stop() {
+                failedInCleanupStop = true;
+              },
+              getSnapshot: () => ({
+                status: "connected",
+                statusLabel: "Connected",
+                uiView: { overviewCard: { metrics: [] }, sections: [] },
+              }),
+              onStateChanged: () => () => {},
+              onEvents(listener: (events: readonly NormalizedIncomingEvent[]) => void | Promise<void>) {
+                failedInEmitter = listener;
+                return () => {
+                  failedInEmitter = null;
+                };
+              },
+              invokeAction: async () => ({ ok: true }),
+            };
+          },
+        },
+        "@mnevie/fake-ok-in": {
+          manifest: {
+            apiVersion: "1.0",
+            id: "ok-in",
+            direction: "incoming",
+            displayName: "OK In",
+            subtitle: "OK",
+            platforms: ["macos"],
+            capabilities: {},
+            configSchema: { type: "object" },
+          },
+          async create() {
+            return {
+              async start() {},
+              async stop() {},
+              getSnapshot: () => ({
+                status: "connected",
+                statusLabel: "Connected",
+                uiView: { overviewCard: { metrics: [] }, sections: [] },
+              }),
+              onStateChanged: () => () => {},
+              onEvents(listener: (events: readonly NormalizedIncomingEvent[]) => void | Promise<void>) {
+                healthyInEmitter = listener;
+                return () => {
+                  healthyInEmitter = null;
+                };
+              },
+              invokeAction: async () => ({ ok: true }),
+            };
+          },
+        },
+        "@mnevie/fake-boom-out": {
+          manifest: {
+            apiVersion: "1.0",
+            id: "boom-out",
+            direction: "outgoing",
+            displayName: "Boom Out",
+            subtitle: "Boom",
+            platforms: ["macos"],
+            capabilities: {},
+            configSchema: { type: "object" },
+          },
+          async create() {
+            return {
+              async start() {
+                throw new Error("boom_outgoing_start");
+              },
+              async stop() {
+                failedOutCleanupStop = true;
+              },
+              async ingest() {
+                failedOutIngestCalled = true;
+              },
+              getSnapshot: () => ({
+                status: "connected",
+                statusLabel: "Connected",
+                uiView: { overviewCard: { metrics: [] }, sections: [] },
+              }),
+              onStateChanged: () => () => {},
+              invokeAction: async () => ({ ok: true }),
+            };
+          },
+        },
+        "@mnevie/fake-ok-out": {
+          manifest: {
+            apiVersion: "1.0",
+            id: "ok-out",
+            direction: "outgoing",
+            displayName: "OK Out",
+            subtitle: "OK",
+            platforms: ["macos"],
+            capabilities: {},
+            configSchema: { type: "object" },
+          },
+          async create() {
+            return {
+              async start() {},
+              async stop() {},
+              async ingest() {
+                healthyOutIngestCount += 1;
+              },
+              getSnapshot: () => ({
+                status: "connected",
+                statusLabel: "Connected",
+                uiView: { overviewCard: { metrics: [] }, sections: [] },
+              }),
+              onStateChanged: () => () => {},
+              invokeAction: async () => ({ ok: true }),
+            };
+          },
+        },
+      },
+    });
+
+    try {
+      const state = host.getUiState();
+      const boomInSlot = state.incoming.find((s) => s.manifest.id === "boom-in")!;
+      const okInSlot = state.incoming.find((s) => s.manifest.id === "ok-in")!;
+      const boomOutSlot = state.outgoing.find((s) => s.manifest.id === "boom-out")!;
+      const okOutSlot = state.outgoing.find((s) => s.manifest.id === "ok-out")!;
+
+      expect(boomInSlot.available).toBe(false);
+      expect(boomInSlot.snapshot).toBeNull();
+      expect(boomInSlot.unavailableReason).toBeTruthy();
+      expect(okInSlot.available).toBe(true);
+      expect(okInSlot.snapshot).not.toBeNull();
+
+      expect(boomOutSlot.available).toBe(false);
+      expect(boomOutSlot.snapshot).toBeNull();
+      expect(boomOutSlot.unavailableReason).toBeTruthy();
+      expect(okOutSlot.available).toBe(true);
+      expect(okOutSlot.snapshot).not.toBeNull();
+
+      expect(failedInCleanupStop).toBe(true);
+      expect(failedOutCleanupStop).toBe(true);
+      expect(failedInEmitter).toBeNull();
+
+      const actionOnFailed = await host.invokeAction("incoming", "boom-in", "pause");
+      expect(actionOnFailed).toMatchObject({ ok: false, errorCode: "connector_unavailable" });
+
+      // Healthy source routes only to ok-out, never to failed boom-out
+      await healthyInEmitter!([
+        {
+          sourceId: "ok-in",
+          receivedAtIso: "2026-12-04T00:00:00.000Z",
+          event: {
+            sourceEventId: "evt-ok-1",
+            kind: "message.created",
+            occurredAt: "2026-12-04T00:00:00.000Z",
+            mode: "live",
+            conversation: { externalId: "c1", type: "direct" },
+            direction: "inbound",
+            sender: { externalId: "+15550000100", identifiers: [{ type: "phone_e164", value: "+15550000100" }] },
+            message: { transport: "sms", contentType: "text", text: "hi" },
+          },
+        },
+      ]);
+      await new Promise((r) => setTimeout(r, 40));
+      expect(healthyOutIngestCount).toBe(1);
+      expect(failedOutIngestCalled).toBe(false);
     } finally {
       await host.stop();
     }
   });
 
-  it("enforces hardened BrowserWindow sandbox preferences and strict CSP on app.html", () => {
+  it("preserves empty type=number form drafts across onStateChanged and catches rejected bridge calls in renderer.ts", async () => {
+    class MockClassList {
+      private readonly set = new Set<string>();
+      add(...tokens: string[]) {
+        for (const t of tokens) this.set.add(t);
+      }
+      remove(...tokens: string[]) {
+        for (const t of tokens) this.set.delete(t);
+      }
+      toggle(token: string, force?: boolean) {
+        if (force === undefined) {
+          if (this.set.has(token)) this.set.delete(token);
+          else this.set.add(token);
+        } else if (force) {
+          this.set.add(token);
+        } else {
+          this.set.delete(token);
+        }
+      }
+      contains(token: string) {
+        return this.set.has(token);
+      }
+    }
+
+    class MockElement {
+      readonly tagName: string;
+      id = "";
+      className = "";
+      readonly classList = new MockClassList();
+      readonly dataset: Record<string, string> = {};
+      readonly style: Record<string, string> = {};
+      readonly attributes = new Map<string, string>();
+      readonly children: MockNode[] = [];
+      readonly listeners = new Map<string, Array<(ev: unknown) => void>>();
+      textContent = "";
+      disabled = false;
+      htmlFor = "";
+      type = "";
+      value = "";
+      checked = false;
+      placeholder = "";
+      required = false;
+      min = "";
+      max = "";
+      alt = "";
+      src = "";
+
+      constructor(tagName: string) {
+        this.tagName = tagName.toLowerCase();
+      }
+      setAttribute(name: string, val: string) {
+        this.attributes.set(name, val);
+      }
+      append(...nodes: MockNode[]) {
+        this.children.push(...nodes);
+      }
+      appendChild(node: MockNode) {
+        this.children.push(node);
+        return node;
+      }
+      replaceChildren(...nodes: MockNode[]) {
+        this.children.length = 0;
+        for (const n of nodes) {
+          if (n instanceof MockDocumentFragment) {
+            this.children.push(...n.children);
+          } else {
+            this.children.push(n);
+          }
+        }
+      }
+      addEventListener(type: string, fn: (ev: unknown) => void) {
+        const list = this.listeners.get(type) ?? [];
+        list.push(fn);
+        this.listeners.set(type, list);
+      }
+      dispatchEvent(type: string) {
+        for (const fn of this.listeners.get(type) ?? []) {
+          fn({ preventDefault: () => {} });
+        }
+      }
+      reportValidity() {
+        return true;
+      }
+      focus() {
+        mockDocument.activeElement = this;
+      }
+    }
+
+    class MockInputElement extends MockElement {
+      selectionStart: number | null = null;
+      selectionEnd: number | null = null;
+      constructor() {
+        super("input");
+      }
+      setSelectionRange(start: number, end: number) {
+        this.selectionStart = start;
+        this.selectionEnd = end;
+      }
+    }
+
+    class MockTextNode {
+      constructor(public textContent: string) {}
+    }
+
+    class MockDocumentFragment {
+      readonly children: MockNode[] = [];
+      append(...nodes: MockNode[]) {
+        this.children.push(...nodes);
+      }
+      appendChild(node: MockNode) {
+        this.children.push(node);
+        return node;
+      }
+    }
+
+    type MockNode = MockElement | MockTextNode | MockDocumentFragment;
+
+    const byId = new Map<string, MockElement>();
+    const brandTitle = new MockElement("div");
+    brandTitle.id = "brand-title";
+    const sidebarMeta = new MockElement("div");
+    sidebarMeta.id = "sidebar-meta";
+    const navList = new MockElement("nav");
+    navList.id = "nav-list";
+    const globalErr = new MockElement("div");
+    globalErr.id = "global-error-banner";
+    const viewHost = new MockElement("div");
+    viewHost.id = "view-host";
+    for (const el of [brandTitle, sidebarMeta, navList, globalErr, viewHost]) {
+      byId.set(el.id, el);
+    }
+
+    const collectAll = (root: MockNode, out: MockElement[] = []): MockElement[] => {
+      if (root instanceof MockElement || root instanceof MockDocumentFragment) {
+        for (const child of root.children) {
+          if (child instanceof MockElement) {
+            out.push(child);
+          }
+          collectAll(child, out);
+        }
+      }
+      return out;
+    };
+
+    const mockDocument = {
+      activeElement: null as MockElement | null,
+      createElement: (tag: string) =>
+        tag.toLowerCase() === "input" ? new MockInputElement() : new MockElement(tag),
+      createDocumentFragment: () => new MockDocumentFragment(),
+      createTextNode: (text: string) => new MockTextNode(text),
+      getElementById: (id: string) => {
+        if (byId.has(id)) return byId.get(id)!;
+        return collectAll(viewHost).find((el) => el.id === id) ?? null;
+      },
+      querySelectorAll: (selector: string) => {
+        if (selector === "[data-focus-key]") {
+          return [...collectAll(navList), ...collectAll(viewHost)].filter(
+            (el) => Boolean(el.dataset["focusKey"]),
+          );
+        }
+        return [];
+      },
+    };
+
+    const invokedActions: Array<{
+      direction: string;
+      connectorId: string;
+      actionId: string;
+      payload?: Record<string, unknown>;
+    }> = [];
+    let stateListener: ((state: AppUiState) => void) | null = null;
+    let navListener: ((view: DesktopNavView) => void) | null = null;
+
+    const sampleState: AppUiState = {
+      appName: "Messaging Connector",
+      appVersion: "0.1.0",
+      platform: "macos",
+      updaterStatus: { state: "idle" },
+      incoming: [
+        {
+          manifest: {
+            apiVersion: "1.0",
+            id: "test-src",
+            direction: "incoming",
+            displayName: "Test Src",
+            subtitle: "Sub",
+            platforms: ["macos"],
+            capabilities: { chatFilters: true, attachments: true },
+            configSchema: { type: "object" },
+          },
+          enabled: true,
+          available: true,
+          unavailableReason: null,
+          snapshot: {
+            status: "connected",
+            statusLabel: "Connected",
+            uiView: {
+              overviewCard: { metrics: [] },
+              sections: [
+                {
+                  id: "sec1",
+                  title: "Sync Window",
+                  blocks: [
+                    {
+                      type: "form",
+                      actionId: "save_cfg",
+                      submitLabel: "Save",
+                      fields: [
+                        {
+                          name: "backfillDays",
+                          label: "Backfill Days",
+                          type: "number",
+                          value: 7,
+                        },
+                      ],
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+          filterState: {
+            filterMode: "opt_out",
+            includedCount: 1,
+            excludedCount: 0,
+            chats: [
+              {
+                externalId: "c-excl",
+                displayName: "Excluded Chat",
+                isGroup: false,
+                excluded: true,
+                attachmentsEnabled: false,
+              },
+            ],
+          },
+        },
+      ],
+      outgoing: [],
+      routes: [{ incomingId: "test-src", outgoingId: "sink-1", enabled: true, queuedEvents: 0, droppedEvents: 0, deliveredEvents: 0, failedDeliveries: 0 }],
+      lastError: null,
+    };
+
+    const mockBridge: MessagingConnectorBridge = {
+      getState: async () => sampleState,
+      onStateChanged: (listener) => {
+        stateListener = listener;
+        return () => {
+          stateListener = null;
+        };
+      },
+      onNavigateView: (listener) => {
+        navListener = listener;
+        return () => {
+          navListener = null;
+        };
+      },
+      invokeAction: async (direction, connectorId, actionId, payload) => {
+        invokedActions.push({ direction, connectorId, actionId, payload });
+        return { ok: true };
+      },
+      filters: {
+        setMode: async () => sampleState,
+        toggleExcluded: async () => sampleState,
+        toggleAttachments: async () => {
+          throw new Error("Cannot enable attachments for an excluded chat.");
+        },
+        refreshChats: async () => sampleState,
+      },
+      routes: {
+        setEnabled: async () => {
+          throw new Error("route_toggle_failed");
+        },
+      },
+      checkForUpdates: async () => sampleState,
+      downloadAndInstallUpdate: async () => sampleState,
+      quitAndInstallUpdate: async () => {},
+      exportDiagnostics: async () => {
+        throw new Error("diag_failed");
+      },
+    };
+
+    const g = globalThis as Record<string, unknown>;
+    const prevWindow = g["window"];
+    const prevDocument = g["document"];
+    const prevHtmlElement = g["HTMLElement"];
+    const prevHtmlInputElement = g["HTMLInputElement"];
+    const unhandledRejections: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandledRejections.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+
+    try {
+      vi.resetModules();
+      g["HTMLElement"] = MockElement;
+      g["HTMLInputElement"] = MockInputElement;
+      g["document"] = mockDocument;
+      g["window"] = { messagingConnector: mockBridge };
+
+      const rendererModulePath = "../src/ui/renderer.js";
+      await import(rendererModulePath);
+      await new Promise((r) => setTimeout(r, 10));
+
+      // Navigate to connector detail and clear the type="number" field
+      navListener!({ kind: "connector", direction: "incoming", id: "test-src" });
+      const findNumberInput = () =>
+        collectAll(viewHost).find(
+          (el): el is MockInputElement =>
+            el instanceof MockInputElement && el.type === "number",
+        )!;
+      const numInput1 = findNumberInput();
+      expect(numInput1.value).toBe("7");
+      numInput1.focus();
+      numInput1.value = "";
+      numInput1.dispatchEvent("input");
+
+      // Simulate onStateChanged tick while field is empty: must remain "" (NOT "0"!)
+      stateListener!(sampleState);
+      const numInput2 = findNumberInput();
+      expect(numInput2.value).toBe("");
+
+      // Submit empty optional numeric field -> ignored cleanly; then type "14" and submit -> 14
+      const form1 = collectAll(viewHost).find((el) => el.tagName === "form")!;
+      form1.dispatchEvent("submit");
+      await new Promise((r) => setTimeout(r, 10));
+      expect(invokedActions[0]!.payload).toEqual({});
+
+      const numInput3 = findNumberInput();
+      numInput3.value = "14";
+      numInput3.dispatchEvent("input");
+      const form2 = collectAll(viewHost).find((el) => el.tagName === "form")!;
+      form2.dispatchEvent("submit");
+      await new Promise((r) => setTimeout(r, 10));
+      expect(invokedActions[1]!.payload).toEqual({ backfillDays: 14 });
+
+      // Trigger rejected route toggle -> caught and shown in global error banner
+      navListener!({ kind: "overview" });
+      const routeCheckbox = collectAll(viewHost).find(
+        (el) => el.dataset["focusKey"] === "route:test-src:sink-1",
+      ) as MockInputElement;
+      routeCheckbox.checked = false;
+      routeCheckbox.dispatchEvent("change");
+      await new Promise((r) => setTimeout(r, 10));
+      expect(globalErr.textContent).toContain("route_toggle_failed");
+      expect(globalErr.classList.contains("hidden")).toBe(false);
+
+      // Trigger rejected filters.toggleAttachments -> caught and shown in global error banner
+      navListener!({ kind: "filters", id: "test-src" });
+      const attCheckbox = collectAll(viewHost).find(
+        (el) => el.dataset["focusKey"] === "filter-att:test-src:c-excl",
+      ) as MockInputElement;
+      attCheckbox.checked = true;
+      attCheckbox.dispatchEvent("change");
+      await new Promise((r) => setTimeout(r, 10));
+      expect(globalErr.textContent).toContain("Cannot enable attachments for an excluded chat.");
+
+      expect(unhandledRejections).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+      g["window"] = prevWindow;
+      g["document"] = prevDocument;
+      g["HTMLElement"] = prevHtmlElement;
+      g["HTMLInputElement"] = prevHtmlInputElement;
+    }
+  });
+
+  it("enforces hardened BrowserWindow sandbox preferences, CSP, and zero connector coupling in host/UI", () => {
     expect(CONTROL_WINDOW_WEB_PREFERENCES).toEqual({
       contextIsolation: true,
       nodeIntegration: false,
@@ -244,12 +1474,30 @@ describe("DesktopHostService", () => {
       webviewTag: false,
       allowRunningInsecureContent: false,
     });
-    const appHtmlPath = fileURLToPath(new URL("../src/ui/app.html", import.meta.url));
-    const appHtml = fs.readFileSync(appHtmlPath, "utf8");
+
+    const uiDir = fileURLToPath(new URL("../src/ui", import.meta.url));
+    const runtimeDir = fileURLToPath(new URL("../src/runtime", import.meta.url));
+    const appHtml = fs.readFileSync(path.join(uiDir, "app.html"), "utf8");
     expect(appHtml).toContain("<title>Messaging Connector</title>");
     expect(appHtml).toContain("Content-Security-Policy");
     expect(appHtml).toContain("default-src 'none'");
     expect(appHtml).toContain("script-src 'self'");
     expect(appHtml).toContain("connect-src 'none'");
+
+    const genericFiles = [
+      path.join(runtimeDir, "desktop-host-service.ts"),
+      path.join(uiDir, "app.html"),
+      path.join(uiDir, "renderer.ts"),
+      path.join(uiDir, "preload.cts"),
+      path.join(uiDir, "ipc-types.ts"),
+      path.join(uiDir, "control-window.ts"),
+    ];
+    const forbiddenTokens = ["apple-messages", "whatsapp", "ingest.mnevie.com", "texting"];
+    for (const filePath of genericFiles) {
+      const text = fs.readFileSync(filePath, "utf8");
+      for (const token of forbiddenTokens) {
+        expect(text.toLowerCase()).not.toContain(token);
+      }
+    }
   });
 });

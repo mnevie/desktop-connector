@@ -15,11 +15,13 @@
     "smoke:electron": "node scripts/electron-smoke.mjs"
   },
   "dependencies": {
-    "@mnevie/channel-texting": "workspace:*",
-    "@mnevie/channel-whatsapp": "workspace:*",
+    "@mnevie/connector-core": "workspace:*",
     "@mnevie/connector-kit": "0.1.0",
+    "@mnevie/incoming-apple-messages": "workspace:*",
+    "@mnevie/incoming-whatsapp": "workspace:*",
     "@mnevie/ingestion-client": "0.2.0",
     "@mnevie/ingestion-protocol": "0.2.0",
+    "@mnevie/outgoing-mnevie": "workspace:*",
     "better-sqlite3-multiple-ciphers": "^13.2.0",
     "electron-updater": "^6.8.11"
   }
