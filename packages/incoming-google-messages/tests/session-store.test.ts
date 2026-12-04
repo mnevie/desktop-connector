@@ -12,6 +12,7 @@ import {
 } from "../src/index.js";
 
 const tempDirs: string[] = [];
+const activeCleanups: Array<() => void> = [];
 
 function makeTempDbPath(): string {
   const dir = fs.mkdtempSync(path.join(tmpdir(), "mnevie-gmsg-store-"));
@@ -20,6 +21,13 @@ function makeTempDbPath(): string {
 }
 
 afterEach(() => {
+  while (activeCleanups.length > 0) {
+    try {
+      activeCleanups.pop()!();
+    } catch {
+      // Ignore cleanup errors during teardown.
+    }
+  }
   while (tempDirs.length > 0) {
     fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
   }
@@ -36,11 +44,13 @@ describe("EncryptedGoogleMessagesSessionStore & GoogleMessagesPrefsStore", () =>
       secretStore,
       now: () => nowMs,
     });
+    activeCleanups.push(() => store1.close());
     const sessionStore1 = await EncryptedGoogleMessagesSessionStore.open({
       store: store1,
       secretStore,
       now: () => nowMs,
     });
+    activeCleanups.push(() => sessionStore1.close());
 
     expect(sessionStore1.hasSession()).toBe(false);
     expect(sessionStore1.loadSession()).toBeNull();
@@ -80,8 +90,11 @@ describe("EncryptedGoogleMessagesSessionStore & GoogleMessagesPrefsStore", () =>
     // Verify raw file on disk is encrypted (not readable as plaintext SQLite).
     expect(() => {
       const rawDb = new Database(dbPath, { readonly: true });
-      rawDb.prepare("SELECT count(*) FROM sqlite_master").get();
-      rawDb.close();
+      try {
+        rawDb.prepare("SELECT count(*) FROM sqlite_master").get();
+      } finally {
+        rawDb.close();
+      }
     }).toThrow();
 
     // Reopen across simulated restart with same SecretStore DEK.
@@ -91,11 +104,13 @@ describe("EncryptedGoogleMessagesSessionStore & GoogleMessagesPrefsStore", () =>
       secretStore,
       now: () => nowMs,
     });
+    activeCleanups.push(() => store2.close());
     const sessionStore2 = await EncryptedGoogleMessagesSessionStore.open({
       store: store2,
       secretStore,
       now: () => nowMs,
     });
+    activeCleanups.push(() => sessionStore2.close());
 
     expect(sessionStore2.hasSession()).toBe(true);
     expect(sessionStore2.loadSession()).toEqual({
@@ -138,10 +153,12 @@ describe("EncryptedGoogleMessagesSessionStore & GoogleMessagesPrefsStore", () =>
     const emptySecretStore = createInMemorySecretStore();
 
     const store = await EncryptedConnectorStore.open({ dbPath, secretStore: secretStoreA });
+    activeCleanups.push(() => store.close());
     const sessionStore = await EncryptedGoogleMessagesSessionStore.open({
       store,
       secretStore: secretStoreA,
     });
+    activeCleanups.push(() => sessionStore.close());
     sessionStore.saveSession({
       pairKey: "pk-1",
       sessionToken: "tok-1",
@@ -169,6 +186,7 @@ describe("EncryptedGoogleMessagesSessionStore & GoogleMessagesPrefsStore", () =>
     const dbPath = makeTempDbPath();
     const secretStore = createInMemorySecretStore();
     const store = await EncryptedConnectorStore.open({ dbPath, secretStore });
+    activeCleanups.push(() => store.close());
     const prefs = new GoogleMessagesPrefsStore({ store });
 
     const bulk = Array.from({ length: MAX_CHAT_CATALOG_ENTRIES + 50 }, (_, i) => ({
@@ -202,11 +220,13 @@ describe("EncryptedGoogleMessagesSessionStore & GoogleMessagesPrefsStore", () =>
       secretStore,
       now: () => nowMs,
     });
+    activeCleanups.push(() => store.close());
     const sessionStore = await EncryptedGoogleMessagesSessionStore.open({
       store,
       secretStore,
       now: () => nowMs,
     });
+    activeCleanups.push(() => sessionStore.close());
 
     sessionStore.saveSession({
       pairKey: "pk-ecdh",

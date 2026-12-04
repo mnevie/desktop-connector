@@ -172,19 +172,25 @@ describe("Google Messages Incoming Connector Plugin", () => {
       dbPath: pairedCtx.paths.dbPath,
       secretStore: pairedCtx.secretStore,
     });
-    const preSessionStore = await EncryptedGoogleMessagesSessionStore.open({
-      store: preStore,
-      secretStore: pairedCtx.secretStore,
-    });
-    preSessionStore.saveSession({
-      pairKey: "pk-saved",
-      sessionToken: "tok-saved",
-      deviceId: "dev-saved",
-      mobileId: "mob-saved",
-      pairedAtIso: "2026-12-01T12:00:00.000Z",
-    });
-    preSessionStore.close();
-    preStore.close();
+    try {
+      const preSessionStore = await EncryptedGoogleMessagesSessionStore.open({
+        store: preStore,
+        secretStore: pairedCtx.secretStore,
+      });
+      try {
+        preSessionStore.saveSession({
+          pairKey: "pk-saved",
+          sessionToken: "tok-saved",
+          deviceId: "dev-saved",
+          mobileId: "mob-saved",
+          pairedAtIso: "2026-12-01T12:00:00.000Z",
+        });
+      } finally {
+        preSessionStore.close();
+      }
+    } finally {
+      preStore.close();
+    }
 
     const pairedInstance = await googleMessagesIncomingPlugin.create(pairedCtx);
     activeCleanups.push(() => pairedInstance.stop());
@@ -411,19 +417,25 @@ describe("Google Messages Incoming Connector Plugin", () => {
       dbPath: pairedNoWorkerCtx.paths.dbPath,
       secretStore: pairedNoWorkerCtx.secretStore,
     });
-    const preSession = await EncryptedGoogleMessagesSessionStore.open({
-      store: preStore,
-      secretStore: pairedNoWorkerCtx.secretStore,
-    });
-    preSession.saveSession({
-      pairKey: "pk-no-worker",
-      sessionToken: "tok-no-worker",
-      deviceId: "dev-no-worker",
-      mobileId: "mob-no-worker",
-      pairedAtIso: "2026-12-01T12:00:00.000Z",
-    });
-    preSession.close();
-    preStore.close();
+    try {
+      const preSession = await EncryptedGoogleMessagesSessionStore.open({
+        store: preStore,
+        secretStore: pairedNoWorkerCtx.secretStore,
+      });
+      try {
+        preSession.saveSession({
+          pairKey: "pk-no-worker",
+          sessionToken: "tok-no-worker",
+          deviceId: "dev-no-worker",
+          mobileId: "mob-no-worker",
+          pairedAtIso: "2026-12-01T12:00:00.000Z",
+        });
+      } finally {
+        preSession.close();
+      }
+    } finally {
+      preStore.close();
+    }
 
     const pairedNoWorkerInst = await googleMessagesIncomingPlugin.create(pairedNoWorkerCtx);
     activeCleanups.push(() => pairedNoWorkerInst.stop());
@@ -613,6 +625,7 @@ describe("Google Messages Incoming Connector Plugin", () => {
       createWorkerTransport: () => brokenTransport,
     });
     const brokenInst = await googleMessagesIncomingPlugin.create(brokenCtx);
+    activeCleanups.push(() => brokenInst.stop());
     await brokenInst.start();
     await brokenInst.invokeAction("start_pairing");
     await expect(brokenInst.stop()).resolves.toBeUndefined();
