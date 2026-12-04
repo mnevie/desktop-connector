@@ -310,6 +310,10 @@ export class GoogleMessagesWorkerBridge {
     return true;
   }
 
+  async showWindow(): Promise<void> {
+    await this.callRpc<void>((requestId) => ({ type: "show_window", requestId }));
+  }
+
   async init(config?: { endpointBaseUrl?: string; maxAttachmentBytes?: number }): Promise<void> {
     await this.callRpc<void>((requestId) => ({
       type: "init",

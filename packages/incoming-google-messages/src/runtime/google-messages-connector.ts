@@ -50,6 +50,7 @@ import {
   GoogleMessagesWorkerBridge,
   createElectronGoogleMessagesTransport,
 } from "../worker/electron-worker-host.js";
+import { createElectronWebSessionTransport } from "../worker/electron-web-transport.js";
 import { buildGoogleMessagesConnectorSnapshot } from "./ui-view.js";
 
 const DEFAULT_WORKER_SHUTDOWN_TIMEOUT_MS = 5_000;
@@ -271,8 +272,16 @@ export class GoogleMessagesIncomingInstance implements IncomingConnectorInstance
   }
 
   private createBridge(): GoogleMessagesWorkerBridge {
+    const useUtilityProcess =
+      this.ctx.config.transportMode === "utility-process" ||
+      process.env.MNEVIE_ELECTRON_SMOKE === "1" ||
+      Boolean(this.ctx.config.endpointBaseUrl);
     const transportFactory =
-      this.ctx.config.createWorkerTransport ?? (() => createElectronGoogleMessagesTransport());
+      this.ctx.config.createWorkerTransport ??
+      (() =>
+        useUtilityProcess
+          ? createElectronGoogleMessagesTransport()
+          : createElectronWebSessionTransport());
 
     const activeBridge = new GoogleMessagesWorkerBridge({
       transport: transportFactory(),
@@ -288,7 +297,11 @@ export class GoogleMessagesIncomingInstance implements IncomingConnectorInstance
           this.ctx.config.onQr?.(qrPayload);
 
           try {
-            const url = await QRCode.toDataURL(qrPayload, { width: 240, margin: 1 });
+            const url = qrPayload.startsWith("data:image/")
+              ? qrPayload
+              : qrPayload.startsWith("https://messages.google.com/web")
+                ? null
+                : await QRCode.toDataURL(qrPayload, { width: 240, margin: 1 });
             if (
               this.stopped ||
               this.disconnected ||
@@ -741,7 +754,11 @@ export class GoogleMessagesIncomingInstance implements IncomingConnectorInstance
     this.ctx.config.onQr?.(res.qrPayload);
     let renderedQr: string | null = null;
     try {
-      renderedQr = await QRCode.toDataURL(res.qrPayload, { width: 240, margin: 1 });
+      renderedQr = res.qrPayload.startsWith("data:image/")
+        ? res.qrPayload
+        : res.qrPayload.startsWith("https://messages.google.com/web")
+          ? null
+          : await QRCode.toDataURL(res.qrPayload, { width: 240, margin: 1 });
     } catch {
       renderedQr = null;
     }
@@ -1156,6 +1173,12 @@ export class GoogleMessagesIncomingInstance implements IncomingConnectorInstance
       switch (actionId) {
         case "start_pairing": {
           await this.startPairingInternal();
+          return { ok: true };
+        }
+
+        case "open_web_window": {
+          const bridge = await this.ensureBridgeReady();
+          await bridge.showWindow();
           return { ok: true };
         }
 
