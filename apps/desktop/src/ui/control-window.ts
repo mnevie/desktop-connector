@@ -259,7 +259,7 @@ export function createControlWindowController(
         height: 720,
         minWidth: 740,
         minHeight: 540,
-        title: "Mnevie Connector",
+        title: "Messaging Connector",
         webPreferences: {
           ...CONTROL_WINDOW_WEB_PREFERENCES,
           preload: preloadPath,

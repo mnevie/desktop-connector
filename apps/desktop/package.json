@@ -1,8 +1,8 @@
 {
-  "name": "@mnevie/desktop-connector",
+  "name": "@mnevie/messaging-connector",
   "version": "0.1.0",
   "private": true,
-  "description": "Unified Mnevie Connector desktop application (Apache-2.0).",
+  "description": "Unified Messaging Connector desktop application (Apache-2.0).",
   "license": "Apache-2.0",
   "author": "Mnevie",
   "type": "module",

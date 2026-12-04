@@ -1,5 +1,5 @@
-appId: com.mnevie.desktop-connector.smoke
-productName: MnevieConnectorSmoke
+appId: com.mnevie.messaging-connector.smoke
+productName: MessagingConnectorSmoke
 electronVersion: "45.6.0"
 asar: true
 asarUnpack:

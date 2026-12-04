@@ -9,7 +9,7 @@ const require = createRequire(import.meta.url);
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const electronPath = require("electron");
 const entryPath = path.join(root, "dist", "main.js");
-const productName = "MnevieConnectorSmoke";
+const productName = "MessagingConnectorSmoke";
 
 function runSmokeBinary(executablePath, args) {
   const result = spawnSync(executablePath, args, {

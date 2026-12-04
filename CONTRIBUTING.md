@@ -1,6 +1,6 @@
-# Contributing to Mnevie WhatsApp Connector
+# Contributing to Messaging Connector
 
-Thank you for contributing to `mnevie/whatsapp-connector`! All contributions are licensed under the [Apache License, Version 2.0](LICENSE).
+Thank you for contributing to `mnevie/messaging-connector`! All contributions are licensed under the [Apache License, Version 2.0](LICENSE).
 
 ## Developer Certificate of Origin (DCO)
 

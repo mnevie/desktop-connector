@@ -2,7 +2,7 @@
   "name": "@mnevie/channel-whatsapp",
   "version": "0.1.0",
   "private": true,
-  "description": "WhatsApp linked-device local channel driver for Mnevie Desktop Connector (Apache-2.0).",
+  "description": "WhatsApp linked-device local channel driver for Messaging Connector (Apache-2.0).",
   "license": "Apache-2.0",
   "type": "module",
   "main": "./dist/index.js",

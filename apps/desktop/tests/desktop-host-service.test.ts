@@ -10,7 +10,12 @@ import {
   type PlatformAdapters,
   type PlatformKind,
 } from "@mnevie/connector-kit/platform";
-import { startDesktopHostService } from "../src/runtime/desktop-host-service.js";
+import {
+  DEFAULT_DESKTOP_UPDATE_FEED_URL,
+  DESKTOP_CONNECTOR_APP_ID,
+  DESKTOP_CONNECTOR_APP_NAME,
+  startDesktopHostService,
+} from "../src/runtime/desktop-host-service.js";
 import { CONTROL_WINDOW_WEB_PREFERENCES } from "../src/ui/control-window.js";
 
 function createNoopWorkerTransport() {
@@ -132,6 +137,12 @@ describe("DesktopHostService", () => {
     try {
       expect(host.acquired).toBe(true);
       const state = host.getUiState();
+      expect(state.appName).toBe("Messaging Connector");
+      expect(DESKTOP_CONNECTOR_APP_NAME).toBe("Messaging Connector");
+      expect(DESKTOP_CONNECTOR_APP_ID).toBe("com.mnevie.messaging-connector");
+      expect(DEFAULT_DESKTOP_UPDATE_FEED_URL).toBe(
+        "https://github.com/mnevie/messaging-connector/releases/latest/download",
+      );
       expect(state.platform).toBe("macos");
       expect(state.texting.available).toBe(true);
       expect(state.texting.state).not.toBeNull();
@@ -235,6 +246,7 @@ describe("DesktopHostService", () => {
     });
     const appHtmlPath = fileURLToPath(new URL("../src/ui/app.html", import.meta.url));
     const appHtml = fs.readFileSync(appHtmlPath, "utf8");
+    expect(appHtml).toContain("<title>Messaging Connector</title>");
     expect(appHtml).toContain("Content-Security-Policy");
     expect(appHtml).toContain("default-src 'none'");
     expect(appHtml).toContain("script-src 'self'");
