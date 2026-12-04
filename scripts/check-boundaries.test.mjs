@@ -245,3 +245,62 @@ test("checkBoundaries allows @mnevie/outgoing-mnevie and enforces isolation in p
     assert.throws(() => checkBoundaries(dir), /Apple Messages chat\.db reference/);
   });
 });
+
+test("checkBoundaries allows @mnevie/incoming-google-messages and enforces isolation", () => {
+  withTempWorkspace((dir) => {
+    fs.mkdirSync(path.join(dir, "packages/incoming-google-messages/src"), { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, "packages/incoming-google-messages/package.json"),
+      JSON.stringify({
+        name: "@mnevie/incoming-google-messages",
+        dependencies: {
+          "@mnevie/connector-core": "workspace:*",
+          "@mnevie/connector-kit": "0.1.0",
+          "@mnevie/ingestion-protocol": "0.2.0",
+          protobufjs: "^7.4.0",
+          qrcode: "^1.5.4",
+        },
+      }),
+    );
+    fs.writeFileSync(
+      path.join(dir, "packages/incoming-google-messages/src/index.ts"),
+      'import "@mnevie/connector-core";\nimport "@mnevie/ingestion-protocol";\nexport const gm = 1;\n',
+    );
+    assert.equal(checkBoundaries(dir).sourceFilesChecked, 1);
+
+    fs.writeFileSync(
+      path.join(dir, "packages/incoming-google-messages/src/bad-wa.ts"),
+      'import "@mnevie/incoming-whatsapp";\n',
+    );
+    assert.throws(() => checkBoundaries(dir), /Forbidden outgoing\/client\/cross-incoming dependency/);
+    fs.rmSync(path.join(dir, "packages/incoming-google-messages/src/bad-wa.ts"));
+
+    fs.writeFileSync(
+      path.join(dir, "packages/incoming-google-messages/src/bad-client.ts"),
+      'import "@mnevie/ingestion-client";\n',
+    );
+    assert.throws(() => checkBoundaries(dir), /Forbidden outgoing\/client\/cross-incoming dependency/);
+    fs.rmSync(path.join(dir, "packages/incoming-google-messages/src/bad-client.ts"));
+
+    const baileysPkg = ["@whiskeysockets", "baileys"].join("/");
+    fs.writeFileSync(
+      path.join(dir, "packages/incoming-google-messages/src/bad-baileys.ts"),
+      `import "${baileysPkg}";\n`,
+    );
+    assert.throws(() => checkBoundaries(dir), /Forbidden WhatsApp\/Baileys dependency/);
+    fs.rmSync(path.join(dir, "packages/incoming-google-messages/src/bad-baileys.ts"));
+
+    fs.writeFileSync(
+      path.join(dir, "packages/incoming-google-messages/src/bad-jid.ts"),
+      `export const jid = "15551234567@${["s.whatsapp", "net"].join(".")}";\n`,
+    );
+    assert.throws(() => checkBoundaries(dir), /legacy WhatsApp JID literal/);
+    fs.rmSync(path.join(dir, "packages/incoming-google-messages/src/bad-jid.ts"));
+
+    fs.writeFileSync(
+      path.join(dir, "packages/incoming-google-messages/src/bad-apple.ts"),
+      `export const db = "${["chat", "db"].join(".")}";\n`,
+    );
+    assert.throws(() => checkBoundaries(dir), /Apple Messages chat\.db reference/);
+  });
+});
