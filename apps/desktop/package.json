@@ -12,6 +12,9 @@
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.ui.json --noEmit",
     "test:unit": "vitest run tests --testTimeout=30000",
     "package:smoke": "pnpm run build && electron-builder --dir --config electron-builder.smoke.yml",
+    "package:mac": "pnpm run build && electron-builder --mac --config electron-builder.release.yml --publish never",
+    "package:win": "pnpm run build && electron-builder --win --config electron-builder.release.yml --publish never",
+    "package:release": "pnpm run build && electron-builder --config electron-builder.release.yml --publish never",
     "smoke:electron": "node scripts/electron-smoke.mjs"
   },
   "dependencies": {
