@@ -13,6 +13,12 @@
       "package": "@mnevie/incoming-whatsapp",
       "enabled": true,
       "config": {}
+    },
+    {
+      "id": "google-messages",
+      "package": "@mnevie/incoming-google-messages",
+      "enabled": true,
+      "config": {}
     }
   ],
   "outgoing": [
@@ -34,6 +40,11 @@
     },
     {
       "incomingId": "whatsapp",
+      "outgoingId": "mnevie",
+      "enabled": true
+    },
+    {
+      "incomingId": "google-messages",
       "outgoingId": "mnevie",
       "enabled": true
     }

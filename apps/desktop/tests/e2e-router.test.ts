@@ -1,3 +1,4 @@
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -17,6 +18,12 @@ import {
 import { InMemoryIngestionMockServer } from "@mnevie/ingestion-client/testing";
 import { INGESTION_SCOPES } from "@mnevie/ingestion-protocol";
 import mnevieOutgoingPlugin from "@mnevie/outgoing-mnevie";
+import googleMessagesIncomingPlugin, {
+  createGoogleMessagesWorkerController,
+  createStubGoogleMessagesTransport,
+  type ParentPortLike,
+  type WorkerTransport,
+} from "@mnevie/incoming-google-messages";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { startDesktopHostService } from "../src/runtime/desktop-host-service.js";
 
@@ -451,6 +458,240 @@ describe("DesktopHostService + ConnectorRouter + MnevieOutgoing E2E", () => {
       expect(displacedSlot.snapshot?.status).toBe("takeover_displaced");
     } finally {
       await host.stop();
+    }
+  });
+
+  it("delivers sms and rcs events from @mnevie/incoming-google-messages through ConnectorRouter to @mnevie/outgoing-mnevie and InMemoryIngestionMockServer", async () => {
+    const dir = makeTempDir();
+    const server = new InMemoryIngestionMockServer();
+    const installationId = "inst_e2e_gmsg_1";
+    const bearer = ["test", "e2e", "gmsg", "tok01"].join("_");
+
+    server.seedInstallation({
+      installationId,
+      provider: "sms",
+      captureEnabled: true,
+      generation: 1,
+      minClientVersion: "0.1.0",
+      revoked: false,
+      tenantDeleted: false,
+      filterMode: "opt_out",
+      excludedConversationIds: [],
+      attachmentsEnabledConversationIds: [],
+      status: "connected",
+    });
+    server.seedToken({
+      token: bearer,
+      installationId,
+      generation: 1,
+      scopes: [...INGESTION_SCOPES],
+    });
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.includes("storage.googleapis.com") || url.includes("/upload/")) {
+        return new Response("", { status: 200 });
+      }
+      return await server.handleRequest(new Request(input, init));
+    };
+
+    const stubProtocol = createStubGoogleMessagesTransport({
+      qrPayload: "https://g.co/messages/pair#c=e2e-gmsg-qr",
+    });
+    const controllers: Array<{ dispose(): void }> = [];
+
+    const createInMemoryWorkerTransport = (): WorkerTransport => {
+      const toWorker = new EventEmitter();
+      const toMain = new EventEmitter();
+      const queuedToMain: unknown[] = [];
+      let mainSubscribed = false;
+
+      const port: ParentPortLike = {
+        postMessage: (msg) =>
+          queueMicrotask(() => {
+            if (!mainSubscribed) queuedToMain.push(msg);
+            else toMain.emit("message", msg);
+          }),
+        on: (_ev, listener) => toWorker.on("message", listener),
+        off: (_ev, listener) => toWorker.off("message", listener),
+      };
+
+      const controller = createGoogleMessagesWorkerController(port, {
+        createProtocolClient: () => stubProtocol,
+      });
+      controllers.push(controller);
+
+      return {
+        postMessage: (msg) => queueMicrotask(() => toWorker.emit("message", { data: msg })),
+        onMessage: (listener) => {
+          mainSubscribed = true;
+          toMain.on("message", listener);
+          while (queuedToMain.length > 0) {
+            const buffered = queuedToMain.shift();
+            queueMicrotask(() => listener(buffered));
+          }
+          return () => toMain.off("message", listener);
+        },
+        onExit: (listener) => {
+          toMain.on("exit", listener);
+          return () => toMain.off("exit", listener);
+        },
+        kill: () => true,
+      };
+    };
+
+    const config: ConnectorAppConfig = {
+      incoming: [
+        {
+          id: "google-messages",
+          package: "@mnevie/incoming-google-messages",
+          enabled: true,
+          config: {
+            autoStartWorker: false,
+            autoConnect: false,
+            syncWindow: {
+              mode: "live",
+              connectedAt: new Date("2026-12-01T00:00:00.000Z"),
+            },
+            createWorkerTransport: createInMemoryWorkerTransport,
+          },
+        },
+      ],
+      outgoing: [
+        {
+          id: "mnevie",
+          package: "@mnevie/outgoing-mnevie",
+          enabled: true,
+          config: {
+            baseUrl: "https://ingest.mnevie.test/v1",
+            personalToken: bearer,
+            fetchImpl: mockFetch,
+            policyPollIntervalMs: 60_000,
+            drainIntervalMs: 60_000,
+            heartbeatIntervalMs: 60_000,
+            commandPollIntervalMs: 60_000,
+          },
+        },
+      ],
+      routes: [
+        {
+          incomingId: "google-messages",
+          outgoingId: "mnevie",
+          enabled: true,
+        },
+      ],
+    };
+
+    const host = await startDesktopHostService({
+      userDataDir: dir,
+      platformKind: "macos",
+      adapters: createHostAdapters(dir),
+      connectorsConfig: config,
+      secretStoreFactory: () => createInMemorySecretStore(),
+      pluginOverrides: {
+        "@mnevie/incoming-google-messages": googleMessagesIncomingPlugin,
+        "@mnevie/outgoing-mnevie": mnevieOutgoingPlugin,
+      },
+    });
+
+    try {
+      expect(
+        fs.existsSync(path.join(dir, "outgoing", "mnevie", "sources", "google-messages", "connector.db")),
+      ).toBe(true);
+
+      const pairAction = await host.invokeAction("incoming", "google-messages", "start_pairing");
+      expect(pairAction.ok).toBe(true);
+
+      await stubProtocol.emitPaired({
+        pairKey: "e2e-pair-key",
+        sessionToken: "e2e-session-tok",
+        deviceId: "e2e-dev-1",
+        mobileId: "e2e-mob-1",
+        pairedAtIso: "2026-12-01T10:00:00.000Z",
+        accountPhoneE164: "+15550009001",
+        accountDisplayName: "Android Device",
+      });
+
+      const tsBase = Date.parse("2026-12-01T12:00:00.000Z");
+      await stubProtocol.emitConversations([
+        {
+          threadId: "thread-sms-1",
+          title: "SMS Contact",
+          isGroup: false,
+          isRcs: false,
+          protocol: "sms",
+          lastMessageAtMs: tsBase,
+        },
+        {
+          threadId: "thread-rcs-1",
+          title: "RCS Contact",
+          isGroup: false,
+          isRcs: true,
+          protocol: "rcs",
+          lastMessageAtMs: tsBase + 1_000,
+        },
+      ]);
+
+      await stubProtocol.emitMessages([
+        {
+          messageId: "msg-sms-1",
+          threadId: "thread-sms-1",
+          conversationType: "direct",
+          senderId: "sender-sms",
+          senderPhoneE164: "+15550009002",
+          senderDisplayName: "SMS Contact",
+          isFromSelf: false,
+          text: "Hello over SMS",
+          timestampMs: tsBase,
+          protocol: "sms",
+          isRcs: false,
+        },
+        {
+          messageId: "msg-rcs-1",
+          threadId: "thread-rcs-1",
+          conversationType: "direct",
+          senderId: "sender-rcs",
+          senderPhoneE164: "+15550009003",
+          senderDisplayName: "RCS Contact",
+          isFromSelf: false,
+          text: "Hello over RCS",
+          timestampMs: tsBase + 1_000,
+          protocol: "rcs",
+          isRcs: true,
+        },
+      ]);
+
+      // Wait for account.profile (2 from stub emitPaired + connected) + 2 conversations + 2 messages = 6 events
+      await waitForCondition(() => {
+        const mnevieSlot = host.getUiState().outgoing.find((s) => s.manifest.id === "mnevie");
+        return (mnevieSlot?.snapshot?.queuedEvents ?? 0) >= 6;
+      });
+
+      const drainRes = await host.invokeAction("outgoing", "mnevie", "drain_now");
+      expect(drainRes.ok).toBe(true);
+      expect(drainRes.data).toEqual({ drained: 6, quarantined: 0 });
+
+      const stored = server.getStoredEvents(installationId);
+      const messageEvents = stored
+        .map((item) => item.event)
+        .filter((e) => e.kind === "message.created");
+      expect(messageEvents).toHaveLength(2);
+      expect(messageEvents.map((e) => e.message.transport)).toEqual(["sms", "rcs"]);
+      expect(messageEvents.map((e) => e.message.text)).toEqual([
+        "Hello over SMS",
+        "Hello over RCS",
+      ]);
+
+      const routeStatus = host
+        .getUiState()
+        .routes.find((r) => r.incomingId === "google-messages" && r.outgoingId === "mnevie");
+      expect(routeStatus?.enabled).toBe(true);
+      expect(routeStatus?.deliveredEvents).toBeGreaterThanOrEqual(3);
+    } finally {
+      await host.stop();
+      for (const c of controllers) {
+        c.dispose();
+      }
     }
   });
 });
