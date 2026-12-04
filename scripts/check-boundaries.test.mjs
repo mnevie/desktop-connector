@@ -118,3 +118,63 @@ test("checkBoundaries allows @mnevie/connector-core and rejects forbidden import
     assert.throws(() => checkBoundaries(dir), /Deep cross-package relative import forbidden/);
   });
 });
+
+test("checkBoundaries allows @mnevie/outgoing-mnevie and enforces isolation in packages/outgoing-*", () => {
+  withTempWorkspace((dir) => {
+    fs.mkdirSync(path.join(dir, "packages/outgoing-mnevie/src"), { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, "packages/outgoing-mnevie/package.json"),
+      JSON.stringify({
+        name: "@mnevie/outgoing-mnevie",
+        dependencies: {
+          "@mnevie/connector-core": "workspace:*",
+          "@mnevie/connector-kit": "0.1.0",
+          "@mnevie/ingestion-client": "0.2.0",
+          "@mnevie/ingestion-protocol": "0.2.0",
+        },
+      }),
+    );
+    fs.writeFileSync(
+      path.join(dir, "packages/outgoing-mnevie/src/index.ts"),
+      'import "@mnevie/connector-core";\nimport "@mnevie/ingestion-client";\n',
+    );
+    assert.equal(checkBoundaries(dir).sourceFilesChecked, 1);
+
+    const incomingPkg = ["@mnevie", "incoming-whatsapp"].join("/");
+    fs.writeFileSync(
+      path.join(dir, "packages/outgoing-mnevie/src/bad-incoming.ts"),
+      `import "${incomingPkg}";\n`,
+    );
+    assert.throws(() => checkBoundaries(dir), /Forbidden incoming\/cross-outgoing dependency/);
+    fs.rmSync(path.join(dir, "packages/outgoing-mnevie/src/bad-incoming.ts"));
+
+    const channelPkg = ["@mnevie", "channel-texting"].join("/");
+    fs.writeFileSync(
+      path.join(dir, "packages/outgoing-mnevie/src/bad-channel.ts"),
+      `import "${channelPkg}";\n`,
+    );
+    assert.throws(() => checkBoundaries(dir), /Forbidden incoming\/cross-outgoing dependency/);
+    fs.rmSync(path.join(dir, "packages/outgoing-mnevie/src/bad-channel.ts"));
+
+    const otherOutgoingPkg = ["@mnevie", "outgoing-muse"].join("/");
+    fs.writeFileSync(
+      path.join(dir, "packages/outgoing-mnevie/src/bad-outgoing.ts"),
+      `import "${otherOutgoingPkg}";\n`,
+    );
+    assert.throws(() => checkBoundaries(dir), /Forbidden incoming\/cross-outgoing dependency/);
+    fs.rmSync(path.join(dir, "packages/outgoing-mnevie/src/bad-outgoing.ts"));
+
+    fs.writeFileSync(
+      path.join(dir, "packages/outgoing-mnevie/src/bad-jid.ts"),
+      `export const jid = "15551234567@${["s.whatsapp", "net"].join(".")}";\n`,
+    );
+    assert.throws(() => checkBoundaries(dir), /legacy WhatsApp JID literal/);
+    fs.rmSync(path.join(dir, "packages/outgoing-mnevie/src/bad-jid.ts"));
+
+    fs.writeFileSync(
+      path.join(dir, "packages/outgoing-mnevie/src/bad-apple.ts"),
+      `export const db = "${["chat", "db"].join(".")}";\n`,
+    );
+    assert.throws(() => checkBoundaries(dir), /Apple Messages chat\.db reference/);
+  });
+});
