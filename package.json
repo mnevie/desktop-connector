@@ -23,6 +23,8 @@
     "test:unit": "pnpm -r --workspace-concurrency=1 run test:unit",
     "test": "pnpm run build && pnpm run test:boundaries && pnpm run test:unit",
     "package:smoke": "pnpm run build && pnpm --filter @mnevie/messaging-connector run package:smoke",
+    "package:mac": "pnpm run build && pnpm --filter @mnevie/messaging-connector run package:mac",
+    "package:win": "pnpm run build && pnpm --filter @mnevie/messaging-connector run package:win",
     "smoke:electron": "pnpm --filter @mnevie/messaging-connector run smoke:electron"
   },
   "devDependencies": {

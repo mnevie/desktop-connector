@@ -29,6 +29,7 @@ const bridge = window.messagingConnector;
 
 let currentState: AppUiState | null = null;
 let activeView: DesktopNavView = { kind: "overview" };
+let lastRenderedViewKey: string | null = null;
 const filterSearchByConnector = new Map<string, string>();
 const formDrafts = new Map<string, Record<string, string | number | boolean>>();
 const actionFeedbackByConnector = new Map<
@@ -109,7 +110,7 @@ function restoreFocusSnapshot(snapshot: FocusSnapshot | null): void {
   const allKeyed = document.querySelectorAll<HTMLElement>("[data-focus-key]");
   for (const el of allKeyed) {
     if (el.dataset["focusKey"] === snapshot.focusKey) {
-      el.focus();
+      el.focus({ preventScroll: true });
       if (
         el instanceof HTMLInputElement &&
         snapshot.selectionStart !== null &&
@@ -123,6 +124,66 @@ function restoreFocusSnapshot(snapshot: FocusSnapshot | null): void {
       }
       break;
     }
+  }
+}
+
+interface ScrollSnapshot {
+  windowX: number;
+  windowY: number;
+  containers: Array<{ selector: string; index: number; scrollTop: number; scrollLeft: number }>;
+}
+
+function getNavViewKey(view: DesktopNavView): string {
+  switch (view.kind) {
+    case "connector":
+      return `connector:${view.direction}:${view.id}`;
+    case "filters":
+      return `filters:${view.id}`;
+    default:
+      return view.kind;
+  }
+}
+
+function captureScrollSnapshot(viewHost: HTMLElement | null): ScrollSnapshot {
+  const windowX = typeof window.scrollX === "number" ? window.scrollX : 0;
+  const windowY = typeof window.scrollY === "number" ? window.scrollY : 0;
+  const containers: ScrollSnapshot["containers"] = [];
+  if (viewHost && typeof viewHost.querySelectorAll === "function") {
+    for (const selector of [".chat-list", "pre"]) {
+      const nodes = viewHost.querySelectorAll<HTMLElement>(selector);
+      for (let index = 0; index < nodes.length; index += 1) {
+        const node = nodes[index];
+        if (!node) continue;
+        if (node.scrollTop > 0 || node.scrollLeft > 0) {
+          containers.push({
+            selector,
+            index,
+            scrollTop: node.scrollTop,
+            scrollLeft: node.scrollLeft,
+          });
+        }
+      }
+    }
+  }
+  return { windowX, windowY, containers };
+}
+
+function restoreScrollSnapshot(
+  viewHost: HTMLElement | null,
+  snapshot: ScrollSnapshot,
+): void {
+  if (viewHost && typeof viewHost.querySelectorAll === "function") {
+    for (const entry of snapshot.containers) {
+      const nodes = viewHost.querySelectorAll<HTMLElement>(entry.selector);
+      const target = nodes[entry.index];
+      if (target) {
+        target.scrollTop = entry.scrollTop;
+        target.scrollLeft = entry.scrollLeft;
+      }
+    }
+  }
+  if (typeof window.scrollTo === "function") {
+    window.scrollTo(snapshot.windowX, snapshot.windowY);
   }
 }
 
@@ -2130,6 +2191,10 @@ function render(state: AppUiState): void {
   renderSidebar(state);
 
   const viewHost = document.getElementById("view-host");
+  const viewKey = getNavViewKey(activeView);
+  const sameView = lastRenderedViewKey === viewKey;
+  const scrollSnapshot = sameView ? captureScrollSnapshot(viewHost) : null;
+
   if (viewHost) {
     let fragment: DocumentFragment;
     switch (activeView.kind) {
@@ -2153,6 +2218,12 @@ function render(state: AppUiState): void {
   }
 
   restoreFocusSnapshot(focusSnapshot);
+  lastRenderedViewKey = viewKey;
+  if (sameView && scrollSnapshot) {
+    restoreScrollSnapshot(viewHost, scrollSnapshot);
+  } else if (!sameView && typeof window.scrollTo === "function") {
+    window.scrollTo(0, 0);
+  }
 }
 
 bridge.onStateChanged(render);
