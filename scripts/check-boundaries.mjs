@@ -8,6 +8,7 @@ export const ALLOWED_MNEVIE_PACKAGES = new Set([
   "@mnevie/ingestion-protocol",
   "@mnevie/ingestion-client",
   "@mnevie/connector-kit",
+  "@mnevie/connector-core",
   "@mnevie/channel-texting",
   "@mnevie/channel-whatsapp",
   "@mnevie/messaging-connector",
@@ -175,6 +176,16 @@ function checkPackageNameAllowed(pkgName, relFile) {
   if (inWhatsapp && pkgName === "@mnevie/channel-texting") {
     throw new Error(`Forbidden channel-texting dependency in ${relFile}: ${pkgName}`);
   }
+  const inConnectorCore = relFile.startsWith("packages/connector-core/");
+  if (
+    inConnectorCore &&
+    (pkgName === "@mnevie/ingestion-client" ||
+      pkgName.startsWith("@mnevie/incoming-") ||
+      pkgName.startsWith("@mnevie/outgoing-") ||
+      pkgName.startsWith("@mnevie/channel-"))
+  ) {
+    throw new Error(`Forbidden plugin/client dependency in ${relFile}: ${pkgName}`);
+  }
 }
 
 export function checkBoundaries(root = ROOT) {
@@ -209,9 +220,27 @@ export function checkBoundaries(root = ROOT) {
       )) {
         const spec = match[1];
         if (!spec) continue;
-        // Ban deep relative cross-package imports (e.g. ../../packages/channel-*)
-        if (spec.startsWith(".") && /(?:^|\/)packages\/channel-(?:texting|whatsapp)(?:\/|$)/.test(spec)) {
-          throw new Error(`Deep cross-package relative import forbidden in ${relFile}: ${spec}`);
+        // Ban deep relative cross-package imports (e.g. ../../packages/connector-core, ../../incoming-*)
+        if (spec.startsWith(".")) {
+          if (
+            /(?:^|\/)packages\/(?:connector-core|incoming-[^/]+|outgoing-[^/]+|channel-(?:texting|whatsapp))(?:\/|$)/.test(
+              spec,
+            )
+          ) {
+            throw new Error(`Deep cross-package relative import forbidden in ${relFile}: ${spec}`);
+          }
+          const resolvedTarget = path.posix.normalize(
+            path.posix.join(path.posix.dirname(relFile), spec),
+          );
+          const targetPkgMatch = resolvedTarget.match(
+            /^packages\/(connector-core|incoming-[^/]+|outgoing-[^/]+|channel-(?:texting|whatsapp))(?:\/|$)/,
+          );
+          if (targetPkgMatch) {
+            const targetPkgDir = `packages/${targetPkgMatch[1]}/`;
+            if (!relFile.startsWith(targetPkgDir)) {
+              throw new Error(`Deep cross-package relative import forbidden in ${relFile}: ${spec}`);
+            }
+          }
         }
         if (spec.startsWith(".") || spec.startsWith("/") || spec.startsWith("node:") || spec.includes("${")) continue;
         const pkgName = spec.startsWith("@")
@@ -238,8 +267,16 @@ export function checkBoundaries(root = ROOT) {
           }
         }
       }
-      if (relFile.startsWith("packages/channel-whatsapp/")) {
+      if (relFile.startsWith("packages/channel-whatsapp/") || relFile.startsWith("packages/connector-core/")) {
         for (const { label, regex } of TEXTING_FORBIDDEN_IN_WHATSAPP) {
+          const hit = content.match(regex);
+          if (hit) {
+            throw new Error(`Boundary cleanliness violation (${label}) in ${relFile}: "${hit[0]}"`);
+          }
+        }
+      }
+      if (relFile.startsWith("packages/connector-core/")) {
+        for (const { label, regex } of LEGACY_JID_PATTERNS) {
           const hit = content.match(regex);
           if (hit) {
             throw new Error(`Boundary cleanliness violation (${label}) in ${relFile}: "${hit[0]}"`);
