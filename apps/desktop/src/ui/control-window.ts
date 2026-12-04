@@ -104,6 +104,16 @@ function assertFilterMode(value: unknown): "opt_out" | "opt_in" {
   return value;
 }
 
+function assertPlainRecord(
+  value: unknown,
+  fieldName: string,
+): Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new TypeError(`Invalid IPC argument "${fieldName}": expected plain object.`);
+  }
+  return value as Record<string, unknown>;
+}
+
 function assertOptionalPlainRecord(
   value: unknown,
   fieldName: string,
@@ -111,10 +121,7 @@ function assertOptionalPlainRecord(
   if (value === undefined) {
     return undefined;
   }
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    throw new TypeError(`Invalid IPC argument "${fieldName}": expected plain object.`);
-  }
-  return value as Record<string, unknown>;
+  return assertPlainRecord(value, fieldName);
 }
 
 export function registerControlWindowIpcHandlers(
@@ -174,6 +181,18 @@ export function registerControlWindowIpcHandlers(
     const validOutgoingId = assertNonEmptyString(outgoingId, "outgoingId");
     const validEnabled = assertBoolean(enabled, "enabled");
     return service.routes.setEnabled(validIncomingId, validOutgoingId, validEnabled);
+  });
+
+  handle("mc:destinations:list-catalog", () => service.destinations.listCatalog());
+
+  handle("mc:destinations:add", (rawInput) => {
+    const validInput = assertPlainRecord(rawInput, "input");
+    const validId = assertNonEmptyString(validInput["id"], "id");
+    const validConfig = assertOptionalPlainRecord(validInput["config"], "config");
+    return service.destinations.addDestination({
+      id: validId,
+      ...(validConfig !== undefined ? { config: validConfig } : {}),
+    });
   });
 
   return () => {

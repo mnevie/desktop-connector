@@ -14,7 +14,33 @@ export type DesktopNavView =
   | { kind: "overview" }
   | { kind: "connector"; direction: ConnectorDirection; id: string }
   | { kind: "filters"; id: string }
+  | { kind: "add-destination" }
   | { kind: "diagnostics" };
+
+export interface DestinationCatalogItem {
+  id: string;
+  package: string;
+  displayName: string;
+  subtitle: string;
+  platforms: readonly PlatformKind[];
+  available: boolean;
+  unavailableReason: string | null;
+  configSchema: Record<string, unknown>;
+  defaultConfig: Record<string, unknown>;
+  currentConfig: Record<string, unknown>;
+}
+
+export interface AddDestinationInput {
+  id: string;
+  config?: Record<string, unknown>;
+}
+
+export interface AddDestinationResult {
+  ok: boolean;
+  state: AppUiState;
+  errorCode?: string;
+  errorMessage?: string;
+}
 
 export type DesktopDiagnosticsScope = string;
 
@@ -80,6 +106,11 @@ export interface MessagingConnectorBridge {
 
   routes: {
     setEnabled(incomingId: string, outgoingId: string, enabled: boolean): Promise<AppUiState>;
+  };
+
+  destinations?: {
+    listCatalog(): Promise<readonly DestinationCatalogItem[]>;
+    addDestination(input: AddDestinationInput): Promise<AddDestinationResult>;
   };
 
   checkForUpdates(): Promise<AppUiState>;

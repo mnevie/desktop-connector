@@ -2,13 +2,18 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  ConnectorAppConfigOverrideSchema,
   ConnectorRouter,
   PluginLoader,
   RouteConfigEntrySchema,
   deepMergeRecords,
+  isSecretConfigSchemaProperty,
   mergeConnectorConfigs,
   parseConnectorAppConfig,
+  stripSecretConfigFields,
+  validateAndSplitDestinationConfig,
   type ConnectorAppConfig,
+  type ConnectorAppConfigOverride,
   type ConnectorPluginContext,
   type ConnectorPluginLogger,
   type IncomingConnectorInstance,
@@ -52,10 +57,13 @@ import {
   type ConnectorShellStatus,
 } from "@mnevie/connector-kit/shell";
 import type {
+  AddDestinationInput,
+  AddDestinationResult,
   AppUiState,
   ConnectorSlotState,
   DesktopDiagnosticsScope,
   DesktopNavView,
+  DestinationCatalogItem,
   ExportDesktopDiagnosticsResult,
 } from "../ui/ipc-types.js";
 import { migrateLegacyChannelStorage } from "./storage-migration.js";
@@ -65,6 +73,11 @@ export const DESKTOP_CONNECTOR_APP_ID = "com.mnevie.messaging-connector" as cons
 export const DESKTOP_CONNECTOR_VERSION = "0.1.0" as const;
 export const DEFAULT_DESKTOP_UPDATE_FEED_URL =
   "https://github.com/mnevie/messaging-connector/releases/latest/download" as const;
+export const DESTINATION_CONFIG_SECRET_PREFIX = "config:" as const;
+
+export function getDestinationConfigSecretKey(fieldName: string): string {
+  return `${DESTINATION_CONFIG_SECRET_PREFIX}${fieldName}`;
+}
 
 const DEFAULT_SHUTDOWN_TIMEOUT_MS = 5_000;
 
@@ -122,6 +135,10 @@ export interface DesktopHostServiceHandle {
   };
   routes: {
     setEnabled(incomingId: string, outgoingId: string, enabled: boolean): Promise<AppUiState>;
+  };
+  destinations: {
+    listCatalog(): Promise<readonly DestinationCatalogItem[]>;
+    addDestination(input: AddDestinationInput): Promise<AddDestinationResult>;
   };
   checkForUpdates(): Promise<AppUiState>;
   downloadAndInstallUpdate(): Promise<AppUiState>;
@@ -378,6 +395,38 @@ function loadPersistedRoutes(
   }
 }
 
+function loadUserConfigOverrides(userConfigPath: string): ConnectorAppConfigOverride {
+  if (!fs.existsSync(userConfigPath)) {
+    return {};
+  }
+  const raw = JSON.parse(fs.readFileSync(userConfigPath, "utf8")) as unknown;
+  return ConnectorAppConfigOverrideSchema.parse(raw);
+}
+
+function writeFileAtomic(filePath: string, content: string): void {
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const tmpPath = `${filePath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+  try {
+    fs.writeFileSync(tmpPath, content, {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    fs.rmSync(tmpPath, { force: true });
+    throw err;
+  }
+}
+
+function saveUserConfigOverrides(
+  userConfigPath: string,
+  overrides: ConnectorAppConfigOverride,
+): void {
+  const parsed = ConnectorAppConfigOverrideSchema.parse(overrides);
+  writeFileAtomic(userConfigPath, `${JSON.stringify(parsed, null, 2)}\n`);
+}
+
 function savePersistedRoutes(
   routesFilePath: string,
   routes: readonly RouteConfigEntry[],
@@ -391,19 +440,7 @@ function savePersistedRoutes(
     version: 1 as const,
     routes: Array.from(deduped.values()),
   };
-  const dir = path.dirname(routesFilePath);
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const tmpPath = `${routesFilePath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
-  try {
-    fs.writeFileSync(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, {
-      encoding: "utf8",
-      mode: 0o600,
-    });
-    fs.renameSync(tmpPath, routesFilePath);
-  } catch (err) {
-    fs.rmSync(tmpPath, { force: true });
-    throw err;
-  }
+  writeFileAtomic(routesFilePath, `${JSON.stringify(payload, null, 2)}\n`);
 }
 
 export async function startDesktopHostService(
@@ -742,6 +779,15 @@ export async function startDesktopHostService(
       routes: {
         setEnabled: async () => getUiState(),
       },
+      destinations: {
+        listCatalog: async () => [],
+        addDestination: async () => ({
+          ok: false,
+          state: getUiState(),
+          errorCode: "instance_lock_not_acquired",
+          errorMessage: "Messaging Connector instance lock not acquired.",
+        }),
+      },
       checkForUpdates: async () => getUiState(),
       downloadAndInstallUpdate: async () => getUiState(),
       quitAndInstallUpdate: () => {},
@@ -759,22 +805,68 @@ export async function startDesktopHostService(
     emitState();
   });
 
-  const createPluginContext = (
+  const pluginSecretStores = new Map<string, SecretStore>();
+
+  const getOrCreatePluginSecretStore = (
     direction: ConnectorDirection,
     connectorId: string,
-    resolvedConfig: Record<string, unknown>,
-  ): ConnectorPluginContext => {
-    const pluginBaseDir = path.join(hostPaths.baseDir, direction, connectorId);
-    const pluginPaths = ensureAppDirectories(createDirectoryAppPaths(pluginBaseDir));
-    const secretStore = options.secretStoreFactory
+    pluginPaths: AppPaths,
+  ): SecretStore => {
+    const cacheKey = `${direction}:${connectorId}`;
+    const cached = pluginSecretStores.get(cacheKey);
+    if (cached) {
+      return cached;
+    }
+    const created = options.secretStoreFactory
       ? options.secretStoreFactory(direction, connectorId, pluginPaths)
       : inElectron
         ? new ElectronSafeStorageSecretStore({ secretsDir: pluginPaths.secretsDir })
         : createInMemorySecretStore();
+    pluginSecretStores.set(cacheKey, created);
+    return created;
+  };
+
+  const hydrateSecretConfigFields = async (
+    configSchema: Record<string, unknown>,
+    secretStore: SecretStore,
+    baseConfig: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> => {
+    const props = configSchema["properties"];
+    if (typeof props !== "object" || props === null || Array.isArray(props)) {
+      return baseConfig;
+    }
+    const hydrated: Record<string, unknown> = { ...baseConfig };
+    for (const [key, rawProp] of Object.entries(props)) {
+      if (!isSecretConfigSchemaProperty(rawProp)) {
+        continue;
+      }
+      if (hydrated[key] !== undefined && hydrated[key] !== null && hydrated[key] !== "") {
+        continue;
+      }
+      const storedSecret = await secretStore.getSecret(getDestinationConfigSecretKey(key));
+      if (storedSecret !== null) {
+        hydrated[key] = storedSecret;
+      }
+    }
+    return hydrated;
+  };
+
+  const createPluginContext = async (
+    direction: ConnectorDirection,
+    connectorId: string,
+    resolvedConfig: Record<string, unknown>,
+    configSchema?: Record<string, unknown>,
+  ): Promise<ConnectorPluginContext> => {
+    const pluginBaseDir = path.join(hostPaths.baseDir, direction, connectorId);
+    const pluginPaths = ensureAppDirectories(createDirectoryAppPaths(pluginBaseDir));
+    const secretStore = getOrCreatePluginSecretStore(direction, connectorId, pluginPaths);
+    const hydratedConfig = configSchema
+      ? await hydrateSecretConfigFields(configSchema, secretStore, resolvedConfig)
+      : resolvedConfig;
     const overrideConfig = options.pluginConfigOverrides?.[connectorId];
     const effectiveConfig = overrideConfig
-      ? deepMergeRecords(resolvedConfig, overrideConfig)
-      : resolvedConfig;
+      ? deepMergeRecords(hydratedConfig, overrideConfig)
+      : hydratedConfig;
 
     return {
       connectorId,
@@ -832,7 +924,12 @@ export async function startDesktopHostService(
       continue;
     }
     try {
-      const ctx = createPluginContext("outgoing", desc.manifest.id, desc.resolvedConfig);
+      const ctx = await createPluginContext(
+        "outgoing",
+        desc.manifest.id,
+        desc.resolvedConfig,
+        desc.manifest.configSchema,
+      );
       const instance = await desc.plugin.create(ctx);
       outgoingInstances.set(desc.manifest.id, instance);
       const unsub = instance.onStateChanged(() => emitState());
@@ -852,7 +949,12 @@ export async function startDesktopHostService(
       continue;
     }
     try {
-      const ctx = createPluginContext("incoming", desc.manifest.id, desc.resolvedConfig);
+      const ctx = await createPluginContext(
+        "incoming",
+        desc.manifest.id,
+        desc.resolvedConfig,
+        desc.manifest.configSchema,
+      );
       const instance = await desc.plugin.create(ctx);
       incomingInstances.set(desc.manifest.id, instance);
       const unsub = instance.onStateChanged(() => emitState());
@@ -970,6 +1072,312 @@ export async function startDesktopHostService(
     return instance.filters;
   };
 
+  const userConfigPath = path.join(hostPaths.baseDir, "connectors.user.json");
+  let addDestinationMutex = Promise.resolve();
+
+  const withAddDestinationLock = async <T>(fn: () => Promise<T>): Promise<T> => {
+    const prev = addDestinationMutex;
+    let release!: () => void;
+    addDestinationMutex = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  };
+
+  const listDestinationCatalog = async (): Promise<readonly DestinationCatalogItem[]> => {
+    if (stopped) {
+      return [];
+    }
+    return outgoingDescriptors
+      .filter((desc) => !desc.entry.enabled && !outgoingInstances.has(desc.manifest.id))
+      .map((desc) => ({
+        id: desc.manifest.id,
+        package: desc.entry.package,
+        displayName: desc.manifest.displayName,
+        subtitle: desc.manifest.subtitle,
+        platforms: [...desc.manifest.platforms],
+        available: desc.available,
+        unavailableReason: desc.unavailableReason,
+        configSchema: desc.manifest.configSchema,
+        defaultConfig: stripSecretConfigFields(
+          desc.manifest.configSchema,
+          desc.manifest.defaultConfig ?? {},
+        ),
+        currentConfig: stripSecretConfigFields(desc.manifest.configSchema, desc.resolvedConfig),
+      }));
+  };
+
+  const addDestination = async (input: AddDestinationInput): Promise<AddDestinationResult> =>
+    await withAddDestinationLock(async () => {
+      if (stopped) {
+        return {
+          ok: false,
+          state: getUiState(),
+          errorCode: "host_stopped",
+          errorMessage: "Messaging Connector host has stopped.",
+        };
+      }
+
+      const descIndex = outgoingDescriptors.findIndex((d) => d.manifest.id === input.id);
+      if (descIndex === -1) {
+        return {
+          ok: false,
+          state: getUiState(),
+          errorCode: "destination_not_found",
+          errorMessage: `Unknown outgoing destination "${input.id}".`,
+        };
+      }
+
+      const desc = outgoingDescriptors[descIndex]!;
+      if (desc.entry.enabled || outgoingInstances.has(desc.manifest.id)) {
+        return {
+          ok: false,
+          state: getUiState(),
+          errorCode: "destination_already_enabled",
+          errorMessage: `Destination "${desc.manifest.displayName}" is already enabled.`,
+        };
+      }
+
+      if (!desc.available) {
+        return {
+          ok: false,
+          state: getUiState(),
+          errorCode: "destination_unavailable",
+          errorMessage:
+            desc.unavailableReason ??
+            `Destination "${desc.manifest.displayName}" is unavailable on this platform.`,
+        };
+      }
+
+      const validation = validateAndSplitDestinationConfig(
+        desc.manifest.configSchema,
+        input.config ?? {},
+        desc.resolvedConfig,
+      );
+      if (!validation.ok) {
+        return {
+          ok: false,
+          state: getUiState(),
+          errorCode: validation.errorCode,
+          errorMessage: validation.errorMessage,
+        };
+      }
+
+      const pluginBaseDir = path.join(hostPaths.baseDir, "outgoing", desc.manifest.id);
+      const pluginPaths = ensureAppDirectories(createDirectoryAppPaths(pluginBaseDir));
+      const secretStore = getOrCreatePluginSecretStore("outgoing", desc.manifest.id, pluginPaths);
+
+      const userConfigExisted = fs.existsSync(userConfigPath);
+      const prevUserConfigRaw = userConfigExisted ? fs.readFileSync(userConfigPath, "utf8") : null;
+      const routesFileExisted = fs.existsSync(routesFilePath);
+      const prevRoutesRaw = routesFileExisted ? fs.readFileSync(routesFilePath, "utf8") : null;
+      const prevSecretValues = new Map<string, string | null>();
+
+      const prevEntry = {
+        ...desc.entry,
+        config: deepMergeRecords(desc.entry.config, {}),
+      };
+      const prevResolvedConfig = deepMergeRecords(desc.resolvedConfig, {});
+      const prevDescriptor = desc;
+      const priorRouteKeys = new Set(
+        router.getRoutes().map((r) => `${r.incomingId}=>${r.outgoingId}`),
+      );
+
+      let createdInstance: OutgoingConnectorInstance | null = null;
+      let createdUnsub: (() => void) | null = null;
+
+      const rollbackAddDestination = async (): Promise<void> => {
+        if (createdUnsub) {
+          try {
+            createdUnsub();
+          } catch {
+            // Ignore unsubscribe errors during rollback
+          }
+          const idx = pluginUnsubscribers.indexOf(createdUnsub);
+          if (idx !== -1) {
+            pluginUnsubscribers.splice(idx, 1);
+          }
+          createdUnsub = null;
+        }
+        outgoingUnsubscribers.delete(desc.manifest.id);
+        outgoingInstances.delete(desc.manifest.id);
+        router.unregisterOutgoing(desc.manifest.id);
+        for (const r of router.getRoutes()) {
+          if (
+            r.outgoingId === desc.manifest.id &&
+            !priorRouteKeys.has(`${r.incomingId}=>${r.outgoingId}`)
+          ) {
+            router.removeRoute(r.incomingId, r.outgoingId);
+          }
+        }
+        outgoingDescriptors[descIndex] = prevDescriptor;
+        prevDescriptor.entry = prevEntry;
+        prevDescriptor.resolvedConfig = prevResolvedConfig;
+
+        if (createdInstance) {
+          const toStop = createdInstance;
+          createdInstance = null;
+          await withBoundedTimeout(
+            Promise.resolve().then(() => toStop.stop()),
+            shutdownTimeoutMs,
+          ).catch(() => {});
+        }
+
+        try {
+          if (userConfigExisted && prevUserConfigRaw !== null) {
+            writeFileAtomic(userConfigPath, prevUserConfigRaw);
+          } else if (!userConfigExisted && fs.existsSync(userConfigPath)) {
+            fs.rmSync(userConfigPath, { force: true });
+          }
+        } catch {
+          // Best-effort config rollback
+        }
+
+        try {
+          if (routesFileExisted && prevRoutesRaw !== null) {
+            writeFileAtomic(routesFilePath, prevRoutesRaw);
+          } else if (!routesFileExisted && fs.existsSync(routesFilePath)) {
+            fs.rmSync(routesFilePath, { force: true });
+          }
+        } catch {
+          // Best-effort routes rollback
+        }
+
+        for (const [storeKey, prevVal] of prevSecretValues.entries()) {
+          try {
+            if (prevVal === null) {
+              await secretStore.deleteSecret(storeKey);
+            } else {
+              await secretStore.setSecret(storeKey, prevVal);
+            }
+          } catch {
+            // Best-effort secret rollback
+          }
+        }
+      };
+
+      try {
+        // 1. Store all secret/password fields encrypted via SecretStore (never in connectors.user.json)
+        for (const [fieldKey, secretValue] of Object.entries(validation.secretFields)) {
+          const storeKey = getDestinationConfigSecretKey(fieldKey);
+          prevSecretValues.set(storeKey, await secretStore.getSecret(storeKey));
+          await secretStore.setSecret(storeKey, secretValue);
+        }
+
+        // 2. Persist non-secret config + enabled: true atomically to connectors.user.json
+        const existingOverrides = loadUserConfigOverrides(userConfigPath);
+        const existingOutgoing = (existingOverrides.outgoing ?? []).filter(
+          (entry) => entry.id !== desc.manifest.id,
+        );
+        const nextOverrides: ConnectorAppConfigOverride = {
+          ...existingOverrides,
+          outgoing: [
+            ...existingOutgoing,
+            {
+              id: desc.manifest.id,
+              enabled: true,
+              config: validation.nonSecretConfig,
+            },
+          ],
+        };
+        saveUserConfigOverrides(userConfigPath, nextOverrides);
+
+        // 3. Hot-load plugin via PluginLoader
+        const reloaded = await loader.loadPlugin(
+          {
+            id: desc.entry.id,
+            package: desc.entry.package,
+            enabled: true,
+            config: validation.nonSecretConfig,
+          },
+          "outgoing",
+          platformKind,
+        );
+
+        const ctx = await createPluginContext(
+          "outgoing",
+          desc.manifest.id,
+          reloaded.resolvedConfig,
+          reloaded.manifest.configSchema,
+        );
+        createdInstance = await reloaded.plugin.create(ctx);
+
+        // 4. Register all active incoming sources before start()
+        if (typeof createdInstance.registerSource === "function") {
+          for (const inDesc of incomingDescriptors) {
+            if (!incomingInstances.has(inDesc.manifest.id)) {
+              continue;
+            }
+            await createdInstance.registerSource({
+              id: inDesc.manifest.id,
+              displayName: inDesc.manifest.displayName,
+              kind: inDesc.manifest.id,
+            });
+          }
+        }
+
+        // 5. Start newly enabled destination plugin
+        await createdInstance.start();
+
+        if (stopped) {
+          await rollbackAddDestination();
+          return {
+            ok: false,
+            state: getUiState(),
+            errorCode: "host_stopped",
+            errorMessage: "Messaging Connector host stopped while adding destination.",
+          };
+        }
+
+        createdUnsub = createdInstance.onStateChanged(() => emitState());
+        outgoingInstances.set(desc.manifest.id, createdInstance);
+        outgoingUnsubscribers.set(desc.manifest.id, createdUnsub);
+        pluginUnsubscribers.push(createdUnsub);
+        pluginFailures.delete(`outgoing:${desc.manifest.id}`);
+        outgoingDescriptors[descIndex] = reloaded;
+
+        // 6. Wire into ConnectorRouter and ensure enabled routes for active incoming sources
+        router.registerOutgoing(desc.manifest.id, createdInstance);
+        router.ensureRouteMatrix(
+          Array.from(incomingInstances.keys()),
+          [desc.manifest.id],
+          true,
+        );
+        if (incomingInstances.size > 0) {
+          savePersistedRoutes(
+            routesFilePath,
+            router.getRoutes().map((r) => ({
+              incomingId: r.incomingId,
+              outgoingId: r.outgoingId,
+              enabled: r.enabled,
+            })),
+          );
+        }
+
+        lastError = null;
+        emitState();
+        return {
+          ok: true,
+          state: getUiState(),
+        };
+      } catch (err) {
+        const code = sanitizeErrorCode(err);
+        await rollbackAddDestination();
+        options.onError?.(err);
+        return {
+          ok: false,
+          state: getUiState(),
+          errorCode: code,
+          errorMessage: err instanceof Error ? err.message : code,
+        };
+      }
+    });
+
   return {
     acquired: true,
     shell,
@@ -1034,6 +1442,10 @@ export async function startDesktopHostService(
         emitState();
         return getUiState();
       },
+    },
+    destinations: {
+      listCatalog: listDestinationCatalog,
+      addDestination,
     },
     checkForUpdates: async () => {
       if (stopped) {

@@ -227,3 +227,287 @@ export function mergeConnectorConfigs(
 
   return parseConnectorAppConfig(combined);
 }
+
+export function isSecretConfigSchemaProperty(prop: unknown): boolean {
+  if (!isPlainRecord(prop)) {
+    return false;
+  }
+  return (
+    prop["type"] === "password" ||
+    prop["format"] === "password" ||
+    prop["secret"] === true ||
+    prop["x-secret"] === true
+  );
+}
+
+export function stripSecretConfigFields(
+  configSchema: Record<string, unknown>,
+  config: Record<string, unknown>,
+): Record<string, unknown> {
+  const properties = isPlainRecord(configSchema["properties"])
+    ? configSchema["properties"]
+    : undefined;
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(config)) {
+    if (properties && isSecretConfigSchemaProperty(properties[key])) {
+      continue;
+    }
+    out[key] = cloneValue(value);
+  }
+  return out;
+}
+
+export type DestinationConfigValidationResult =
+  | {
+      ok: true;
+      nonSecretConfig: Record<string, unknown>;
+      secretFields: Record<string, string>;
+      effectiveConfig: Record<string, unknown>;
+    }
+  | {
+      ok: false;
+      errorCode: string;
+      errorMessage: string;
+    };
+
+export function validateAndSplitDestinationConfig(
+  configSchema: Record<string, unknown>,
+  inputConfig: Record<string, unknown>,
+  baseConfig: Record<string, unknown> = {},
+): DestinationConfigValidationResult {
+  if (!isPlainRecord(inputConfig)) {
+    return {
+      ok: false,
+      errorCode: "invalid_destination_config",
+      errorMessage: "Destination configuration must be a plain object.",
+    };
+  }
+
+  const properties = isPlainRecord(configSchema["properties"])
+    ? configSchema["properties"]
+    : undefined;
+  const requiredSet = new Set<string>();
+  if (Array.isArray(configSchema["required"])) {
+    for (const reqKey of configSchema["required"]) {
+      if (typeof reqKey === "string" && reqKey.trim()) {
+        requiredSet.add(reqKey);
+      }
+    }
+  }
+  if (properties) {
+    for (const [key, rawProp] of Object.entries(properties)) {
+      if (isPlainRecord(rawProp) && rawProp["required"] === true) {
+        requiredSet.add(key);
+      }
+    }
+  }
+
+  const safeBase = stripSecretConfigFields(configSchema, baseConfig);
+  const mergedInput = deepMergeRecords(safeBase, inputConfig);
+
+  if (properties && configSchema["additionalProperties"] === false) {
+    for (const key of Object.keys(inputConfig)) {
+      if (!Object.prototype.hasOwnProperty.call(properties, key)) {
+        return {
+          ok: false,
+          errorCode: "invalid_destination_config",
+          errorMessage: `Unknown configuration field "${key}".`,
+        };
+      }
+    }
+  }
+
+  const nonSecretConfig: Record<string, unknown> = {};
+  const secretFields: Record<string, string> = {};
+  const effectiveConfig: Record<string, unknown> = {};
+
+  if (properties) {
+    for (const [key, rawProp] of Object.entries(properties)) {
+      const prop = isPlainRecord(rawProp) ? rawProp : {};
+      const label =
+        typeof prop["title"] === "string" && prop["title"].trim()
+          ? prop["title"].trim()
+          : key;
+      const isSecret = isSecretConfigSchemaProperty(prop);
+      const isRequired = requiredSet.has(key);
+
+      let value = mergedInput[key];
+      if (value === undefined && prop["default"] !== undefined) {
+        value = cloneValue(prop["default"]);
+      }
+
+      if (value === undefined || value === null) {
+        if (isRequired) {
+          return {
+            ok: false,
+            errorCode: "invalid_destination_config",
+            errorMessage: `Missing required field "${label}".`,
+          };
+        }
+        continue;
+      }
+
+      const rawType = typeof prop["type"] === "string" ? prop["type"] : undefined;
+
+      if (isSecret) {
+        if (typeof value !== "string") {
+          return {
+            ok: false,
+            errorCode: "invalid_destination_config",
+            errorMessage: `Field "${label}" must be a string.`,
+          };
+        }
+        if (value.length === 0) {
+          if (isRequired) {
+            return {
+              ok: false,
+              errorCode: "invalid_destination_config",
+              errorMessage: `Missing required field "${label}".`,
+            };
+          }
+          continue;
+        }
+        if (typeof prop["minLength"] === "number" && value.length < prop["minLength"]) {
+          return {
+            ok: false,
+            errorCode: "invalid_destination_config",
+            errorMessage: `Field "${label}" must be at least ${prop["minLength"]} characters.`,
+          };
+        }
+        if (typeof prop["maxLength"] === "number" && value.length > prop["maxLength"]) {
+          return {
+            ok: false,
+            errorCode: "invalid_destination_config",
+            errorMessage: `Field "${label}" must be at most ${prop["maxLength"]} characters.`,
+          };
+        }
+        secretFields[key] = value;
+        effectiveConfig[key] = value;
+        continue;
+      }
+
+      if (rawType === "string") {
+        if (typeof value !== "string") {
+          return {
+            ok: false,
+            errorCode: "invalid_destination_config",
+            errorMessage: `Field "${label}" must be a string.`,
+          };
+        }
+        if (value.trim().length === 0) {
+          if (isRequired) {
+            return {
+              ok: false,
+              errorCode: "invalid_destination_config",
+              errorMessage: `Missing required field "${label}".`,
+            };
+          }
+          if (Object.prototype.hasOwnProperty.call(inputConfig, key)) {
+            continue;
+          }
+        }
+        if (Array.isArray(prop["enum"]) && !prop["enum"].includes(value)) {
+          return {
+            ok: false,
+            errorCode: "invalid_destination_config",
+            errorMessage: `Field "${label}" must be one of: ${prop["enum"].join(", ")}.`,
+          };
+        }
+        if (typeof prop["minLength"] === "number" && value.length < prop["minLength"]) {
+          return {
+            ok: false,
+            errorCode: "invalid_destination_config",
+            errorMessage: `Field "${label}" must be at least ${prop["minLength"]} characters.`,
+          };
+        }
+        if (typeof prop["maxLength"] === "number" && value.length > prop["maxLength"]) {
+          return {
+            ok: false,
+            errorCode: "invalid_destination_config",
+            errorMessage: `Field "${label}" must be at most ${prop["maxLength"]} characters.`,
+          };
+        }
+        if (typeof prop["pattern"] === "string") {
+          const regex = new RegExp(prop["pattern"]);
+          if (!regex.test(value)) {
+            return {
+              ok: false,
+              errorCode: "invalid_destination_config",
+              errorMessage: `Field "${label}" does not match expected format.`,
+            };
+          }
+        }
+        nonSecretConfig[key] = value;
+        effectiveConfig[key] = value;
+        continue;
+      }
+
+      if (rawType === "number" || rawType === "integer") {
+        if (typeof value !== "number" || !Number.isFinite(value)) {
+          return {
+            ok: false,
+            errorCode: "invalid_destination_config",
+            errorMessage: `Field "${label}" must be a valid number.`,
+          };
+        }
+        if (rawType === "integer" && !Number.isInteger(value)) {
+          return {
+            ok: false,
+            errorCode: "invalid_destination_config",
+            errorMessage: `Field "${label}" must be an integer.`,
+          };
+        }
+        if (typeof prop["minimum"] === "number" && value < prop["minimum"]) {
+          return {
+            ok: false,
+            errorCode: "invalid_destination_config",
+            errorMessage: `Field "${label}" must be at least ${prop["minimum"]}.`,
+          };
+        }
+        if (typeof prop["maximum"] === "number" && value > prop["maximum"]) {
+          return {
+            ok: false,
+            errorCode: "invalid_destination_config",
+            errorMessage: `Field "${label}" must be at most ${prop["maximum"]}.`,
+          };
+        }
+        nonSecretConfig[key] = value;
+        effectiveConfig[key] = value;
+        continue;
+      }
+
+      if (rawType === "boolean") {
+        if (typeof value !== "boolean") {
+          return {
+            ok: false,
+            errorCode: "invalid_destination_config",
+            errorMessage: `Field "${label}" must be a boolean.`,
+          };
+        }
+        nonSecretConfig[key] = value;
+        effectiveConfig[key] = value;
+        continue;
+      }
+
+      nonSecretConfig[key] = cloneValue(value);
+      effectiveConfig[key] = cloneValue(value);
+    }
+  }
+
+  for (const [key, value] of Object.entries(mergedInput)) {
+    if (properties && Object.prototype.hasOwnProperty.call(properties, key)) {
+      continue;
+    }
+    if (value !== undefined) {
+      nonSecretConfig[key] = cloneValue(value);
+      effectiveConfig[key] = cloneValue(value);
+    }
+  }
+
+  return {
+    ok: true,
+    nonSecretConfig,
+    secretFields,
+    effectiveConfig,
+  };
+}

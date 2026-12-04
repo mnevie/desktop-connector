@@ -7,12 +7,16 @@ export {
   ConnectorPluginEntryOverrideSchema,
   RouteConfigEntrySchema,
   deepMergeRecords,
+  isSecretConfigSchemaProperty,
   mergeConnectorConfigs,
   parseConnectorAppConfig,
+  stripSecretConfigFields,
+  validateAndSplitDestinationConfig,
   type ConnectorAppConfig,
   type ConnectorAppConfigOverride,
   type ConnectorPluginEntryConfig,
   type ConnectorPluginEntryOverride,
+  type DestinationConfigValidationResult,
   type RouteConfigEntry,
 } from "./config.js";
 export {

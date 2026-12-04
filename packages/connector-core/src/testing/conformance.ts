@@ -24,7 +24,9 @@ import type {
 } from "../contracts.js";
 import { validateConnectorPluginManifest } from "../plugin-loader.js";
 import type {
+  ConnectorActionResult,
   ConnectorSnapshot,
+  ConnectorStatus,
   ConnectorUiView,
   IncomingFilterState,
 } from "../ui-types.js";
@@ -172,8 +174,79 @@ export const IncomingFilterStateSchema = z.object({
   chats: z.array(ChatFilterItemSchema),
 });
 
+export function assertValidConfigSchema(
+  configSchema: Record<string, unknown>,
+): Record<string, unknown> {
+  assert.ok(
+    typeof configSchema === "object" && configSchema !== null && !Array.isArray(configSchema),
+    "manifest.configSchema must be a plain object",
+  );
+  if (configSchema["type"] !== undefined) {
+    assert.equal(
+      configSchema["type"],
+      "object",
+      'manifest.configSchema.type (when specified) must be "object"',
+    );
+  }
+  if (configSchema["properties"] !== undefined) {
+    const props = configSchema["properties"];
+    assert.ok(
+      typeof props === "object" && props !== null && !Array.isArray(props),
+      "manifest.configSchema.properties must be a plain object",
+    );
+    for (const [key, prop] of Object.entries(props)) {
+      assert.ok(key.trim().length > 0, "configSchema property key must be non-empty");
+      assert.ok(
+        typeof prop === "object" && prop !== null && !Array.isArray(prop),
+        `configSchema.properties["${key}"] must be a plain object`,
+      );
+      const propRecord = prop as Record<string, unknown>;
+      if (propRecord["type"] !== undefined) {
+        assert.equal(
+          typeof propRecord["type"],
+          "string",
+          `configSchema.properties["${key}"].type must be a string`,
+        );
+      }
+      if (propRecord["enum"] !== undefined) {
+        assert.ok(
+          Array.isArray(propRecord["enum"]) && propRecord["enum"].length > 0,
+          `configSchema.properties["${key}"].enum must be a non-empty array`,
+        );
+      }
+    }
+  }
+  if (configSchema["required"] !== undefined) {
+    assert.ok(
+      Array.isArray(configSchema["required"]) &&
+        configSchema["required"].every((item) => typeof item === "string" && item.trim().length > 0),
+      "manifest.configSchema.required must be an array of non-empty strings",
+    );
+  }
+  return configSchema;
+}
+
 export function assertValidConnectorUiView(view: ConnectorUiView): ConnectorUiView {
   ConnectorUiViewSchema.parse(view);
+  const seenSectionIds = new Set<string>();
+  for (const section of view.sections) {
+    assert.ok(
+      !seenSectionIds.has(section.id),
+      `Duplicate UiSection id "${section.id}" in ConnectorUiView`,
+    );
+    seenSectionIds.add(section.id);
+    for (const block of section.blocks) {
+      if (block.type === "table") {
+        for (const [rowIndex, row] of block.rows.entries()) {
+          assert.equal(
+            row.length,
+            block.columns.length,
+            `Table block in section "${section.id}" row ${rowIndex} length (${row.length}) must match columns length (${block.columns.length})`,
+          );
+        }
+      }
+    }
+  }
   return view;
 }
 
@@ -181,6 +254,7 @@ export function assertValidConnectorSnapshot(
   snapshot: ConnectorSnapshot,
 ): ConnectorSnapshot {
   ConnectorSnapshotSchema.parse(snapshot);
+  assertValidConnectorUiView(snapshot.uiView);
   return snapshot;
 }
 
@@ -189,6 +263,19 @@ export function assertValidIncomingFilterState(
 ): IncomingFilterState {
   IncomingFilterStateSchema.parse(state);
   return state;
+}
+
+export function assertValidConnectorActionResult(
+  result: ConnectorActionResult,
+): ConnectorActionResult {
+  ConnectorActionResultSchema.parse(result);
+  if (!result.ok) {
+    assert.ok(
+      typeof result.errorCode === "string" || typeof result.errorMessage === "string",
+      "Failed ConnectorActionResult (ok: false) must include errorCode or errorMessage",
+    );
+  }
+  return result;
 }
 
 export interface TestPluginContextHandle<TConfig = Record<string, unknown>> {
@@ -309,13 +396,24 @@ export function createSyntheticNormalizedIncomingEvent(
   };
 }
 
+export interface ConformanceAuthLifecycleOptions {
+  signInActionId: string;
+  signInPayload?: Record<string, unknown>;
+  expectedSignedInStatuses?: readonly ConnectorStatus[];
+  signOutActionId?: string;
+  signOutPayload?: Record<string, unknown>;
+  expectedSignedOutStatuses?: readonly ConnectorStatus[];
+}
+
 export interface IncomingConformanceOptions<TConfig = Record<string, unknown>> {
   plugin: IncomingConnectorPlugin<TConfig>;
   config?: TConfig;
   context?: ConnectorPluginContext<TConfig>;
   unknownActionId?: string;
   sampleAction?: { actionId: string; payload?: Record<string, unknown> };
+  authLifecycle?: ConformanceAuthLifecycleOptions;
   validateFilters?: boolean;
+  forbiddenDiagnosticSubstrings?: readonly string[];
 }
 
 export async function runIncomingPluginConformance<TConfig = Record<string, unknown>>(
@@ -325,6 +423,7 @@ export async function runIncomingPluginConformance<TConfig = Record<string, unkn
   const manifest = validateConnectorPluginManifest(plugin.manifest);
   assert.equal(manifest.apiVersion, "1.0");
   assert.equal(manifest.direction, "incoming");
+  assertValidConfigSchema(manifest.configSchema);
 
   const ctxHandle = options.context
     ? null
@@ -347,11 +446,16 @@ export async function runIncomingPluginConformance<TConfig = Record<string, unkn
     const initialSnapshot = assertValidConnectorSnapshot(instance.getSnapshot());
     assert.ok(initialSnapshot.uiView.overviewCard);
 
-    const stateEvents: ConnectorSnapshot[] = [];
-    const unsubscribeState = instance.onStateChanged((snapshot) => {
-      stateEvents.push(assertValidConnectorSnapshot(snapshot));
+    const stateEventsA: ConnectorSnapshot[] = [];
+    const stateEventsB: ConnectorSnapshot[] = [];
+    const unsubscribeStateA = instance.onStateChanged((snapshot) => {
+      stateEventsA.push(assertValidConnectorSnapshot(snapshot));
     });
-    assert.equal(typeof unsubscribeState, "function");
+    const unsubscribeStateB = instance.onStateChanged((snapshot) => {
+      stateEventsB.push(assertValidConnectorSnapshot(snapshot));
+    });
+    assert.equal(typeof unsubscribeStateA, "function");
+    assert.equal(typeof unsubscribeStateB, "function");
 
     const receivedBatches: NormalizedIncomingEvent[][] = [];
     const unsubscribeEvents = instance.onEvents((events) => {
@@ -365,23 +469,51 @@ export async function runIncomingPluginConformance<TConfig = Record<string, unkn
 
     assertValidConnectorSnapshot(instance.getSnapshot());
 
-    const unknownResult = await instance.invokeAction(
-      options.unknownActionId ?? "__conformance_unknown_action__",
+    const unknownResult = assertValidConnectorActionResult(
+      await instance.invokeAction(options.unknownActionId ?? "__conformance_unknown_action__"),
     );
-    ConnectorActionResultSchema.parse(unknownResult);
     assert.equal(unknownResult.ok, false);
-    assert.ok(
-      typeof unknownResult.errorCode === "string" ||
-        typeof unknownResult.errorMessage === "string",
-      "Unknown invokeAction result must include errorCode or errorMessage",
-    );
 
     if (options.sampleAction) {
       const actionRes = await instance.invokeAction(
         options.sampleAction.actionId,
         options.sampleAction.payload,
       );
-      ConnectorActionResultSchema.parse(actionRes);
+      assertValidConnectorActionResult(actionRes);
+      assertValidConnectorSnapshot(instance.getSnapshot());
+    }
+
+    if (options.authLifecycle) {
+      const signInRes = assertValidConnectorActionResult(
+        await instance.invokeAction(
+          options.authLifecycle.signInActionId,
+          options.authLifecycle.signInPayload,
+        ),
+      );
+      assert.equal(signInRes.ok, true, "authLifecycle.signInActionId must return ok: true");
+      const signedInSnap = assertValidConnectorSnapshot(instance.getSnapshot());
+      if (options.authLifecycle.expectedSignedInStatuses?.length) {
+        assert.ok(
+          options.authLifecycle.expectedSignedInStatuses.includes(signedInSnap.status),
+          `Expected status after sign-in to be one of [${options.authLifecycle.expectedSignedInStatuses.join(", ")}], got "${signedInSnap.status}"`,
+        );
+      }
+      if (options.authLifecycle.signOutActionId) {
+        const signOutRes = assertValidConnectorActionResult(
+          await instance.invokeAction(
+            options.authLifecycle.signOutActionId,
+            options.authLifecycle.signOutPayload,
+          ),
+        );
+        assert.equal(signOutRes.ok, true, "authLifecycle.signOutActionId must return ok: true");
+        const signedOutSnap = assertValidConnectorSnapshot(instance.getSnapshot());
+        if (options.authLifecycle.expectedSignedOutStatuses?.length) {
+          assert.ok(
+            options.authLifecycle.expectedSignedOutStatuses.includes(signedOutSnap.status),
+            `Expected status after sign-out to be one of [${options.authLifecycle.expectedSignedOutStatuses.join(", ")}], got "${signedOutSnap.status}"`,
+          );
+        }
+      }
     }
 
     if (manifest.capabilities.chatFilters && options.validateFilters !== false) {
@@ -397,23 +529,37 @@ export async function runIncomingPluginConformance<TConfig = Record<string, unkn
       assertValidIncomingFilterState(instance.filters.getFilterState());
     }
 
-    if (manifest.capabilities.diagnostics && typeof instance.exportDiagnostics === "function") {
-      const diag = await instance.exportDiagnostics();
+    if (manifest.capabilities.diagnostics) {
+      assert.equal(
+        typeof instance.exportDiagnostics,
+        "function",
+        "Incoming plugin declaring capabilities.diagnostics=true must implement exportDiagnostics()",
+      );
+      const diag = await instance.exportDiagnostics!();
       SanitizedDiagnosticsSnapshotSchema.parse(diag);
+      const serialized = JSON.stringify(diag);
+      for (const forbidden of options.forbiddenDiagnosticSubstrings ?? []) {
+        assert.ok(
+          !serialized.includes(forbidden),
+          "exportDiagnostics() must not leak forbidden content or secrets",
+        );
+      }
     }
 
-    unsubscribeState();
+    unsubscribeStateA();
+    const stateCountAAtUnsubscribe = stateEventsA.length;
     unsubscribeEvents();
 
-    const stateCountAtUnsubscribe = stateEvents.length;
     await instance.stop();
     // stop() must be idempotent
     await instance.stop();
+    assertValidConnectorSnapshot(instance.getSnapshot());
     assert.equal(
-      stateEvents.length,
-      stateCountAtUnsubscribe,
+      stateEventsA.length,
+      stateCountAAtUnsubscribe,
       "Unsubscribed onStateChanged listener must not receive events after unsubscribe",
     );
+    unsubscribeStateB();
   } finally {
     ctxHandle?.cleanup();
   }
@@ -424,9 +570,13 @@ export interface OutgoingConformanceOptions<TConfig = Record<string, unknown>> {
   config?: TConfig;
   context?: ConnectorPluginContext<TConfig>;
   sourceRegistration?: OutgoingSourceRegistration;
+  skipSecondarySource?: boolean;
   sampleEvents?: readonly NormalizedIncomingEvent[];
+  testFaultIsolation?: boolean;
   unknownActionId?: string;
   sampleAction?: { actionId: string; payload?: Record<string, unknown> };
+  authLifecycle?: ConformanceAuthLifecycleOptions;
+  forbiddenDiagnosticSubstrings?: readonly string[];
 }
 
 export async function runOutgoingPluginConformance<TConfig = Record<string, unknown>>(
@@ -436,6 +586,7 @@ export async function runOutgoingPluginConformance<TConfig = Record<string, unkn
   const manifest = validateConnectorPluginManifest(plugin.manifest);
   assert.equal(manifest.apiVersion, "1.0");
   assert.equal(manifest.direction, "outgoing");
+  assertValidConfigSchema(manifest.configSchema);
 
   const ctxHandle = options.context
     ? null
@@ -457,22 +608,35 @@ export async function runOutgoingPluginConformance<TConfig = Record<string, unkn
 
     assertValidConnectorSnapshot(instance.getSnapshot());
 
-    const stateEvents: ConnectorSnapshot[] = [];
-    const unsubscribeState = instance.onStateChanged((snapshot) => {
-      stateEvents.push(assertValidConnectorSnapshot(snapshot));
+    const stateEventsA: ConnectorSnapshot[] = [];
+    const stateEventsB: ConnectorSnapshot[] = [];
+    const unsubscribeStateA = instance.onStateChanged((snapshot) => {
+      stateEventsA.push(assertValidConnectorSnapshot(snapshot));
     });
-    assert.equal(typeof unsubscribeState, "function");
+    const unsubscribeStateB = instance.onStateChanged((snapshot) => {
+      stateEventsB.push(assertValidConnectorSnapshot(snapshot));
+    });
+    assert.equal(typeof unsubscribeStateA, "function");
+    assert.equal(typeof unsubscribeStateB, "function");
 
     const sourceReg: OutgoingSourceRegistration = options.sourceRegistration ?? {
       id: "conformance-source",
       displayName: "Conformance Source",
       kind: "sms",
     };
+    const secondarySourceReg: OutgoingSourceRegistration = {
+      id: `${sourceReg.id}-secondary`,
+      displayName: `${sourceReg.displayName} Secondary`,
+      kind: "whatsapp",
+    };
 
     if (typeof instance.registerSource === "function") {
       await instance.registerSource(sourceReg);
-      // registerSource should be idempotent for the same source id
+      // registerSource must be idempotent for the same source id
       await instance.registerSource(sourceReg);
+      if (!options.skipSecondarySource) {
+        await instance.registerSource(secondarySourceReg);
+      }
     }
 
     await instance.start();
@@ -481,46 +645,154 @@ export async function runOutgoingPluginConformance<TConfig = Record<string, unkn
 
     assertValidConnectorSnapshot(instance.getSnapshot());
 
+    const syntheticText = "Hello from plugin conformance suite";
     const events = options.sampleEvents ?? [
-      createSyntheticNormalizedIncomingEvent(sourceReg.id),
+      createSyntheticNormalizedIncomingEvent(sourceReg.id, { text: syntheticText }),
     ];
     await instance.ingest(sourceReg.id, events);
     await instance.ingest(sourceReg.id, []);
+    if (!options.skipSecondarySource && typeof instance.registerSource === "function") {
+      await instance.ingest(secondarySourceReg.id, [
+        createSyntheticNormalizedIncomingEvent(secondarySourceReg.id, {
+          sourceEventId: "conformance-secondary-evt-1",
+          transport: "whatsapp",
+          text: syntheticText,
+        }),
+      ]);
+    }
 
-    const unknownResult = await instance.invokeAction(
-      options.unknownActionId ?? "__conformance_unknown_action__",
+    if (options.testFaultIsolation !== false) {
+      const nowIso = "2026-01-15T12:00:00.000Z";
+      const faultIsolatedEvent: NormalizedIncomingEvent = {
+        sourceId: sourceReg.id,
+        receivedAtIso: nowIso,
+        event: {
+          sourceEventId: "conformance-fault-att-evt-1",
+          kind: "message.created",
+          occurredAt: nowIso,
+          mode: "live",
+          conversation: {
+            externalId: "conformance-chat-1",
+            type: "direct",
+            title: "Conformance Test Contact",
+          },
+          direction: "inbound",
+          sender: {
+            externalId: "+15550000100",
+            displayName: "Conformance Contact",
+            isSelf: false,
+            identifiers: [{ type: "phone_e164", value: "+15550000100" }],
+          },
+          message: {
+            transport: "sms",
+            contentType: "image",
+            text: syntheticText,
+            attachments: [
+              {
+                kind: "image",
+                uploaded: false,
+                mimeType: "image/png",
+                sizeBytes: 128,
+              },
+            ],
+          },
+        },
+        attachments: [
+          {
+            attachmentId: "conformance-failing-att",
+            mimeType: "image/png",
+            sizeBytes: 128,
+            async readBytes() {
+              throw new Error("conformance_simulated_attachment_read_failure");
+            },
+          },
+        ],
+      };
+      await instance.ingest(sourceReg.id, [faultIsolatedEvent]);
+    }
+
+    assertValidConnectorSnapshot(instance.getSnapshot());
+
+    const unknownResult = assertValidConnectorActionResult(
+      await instance.invokeAction(options.unknownActionId ?? "__conformance_unknown_action__"),
     );
-    ConnectorActionResultSchema.parse(unknownResult);
     assert.equal(unknownResult.ok, false);
-    assert.ok(
-      typeof unknownResult.errorCode === "string" ||
-        typeof unknownResult.errorMessage === "string",
-      "Unknown invokeAction result must include errorCode or errorMessage",
-    );
 
     if (options.sampleAction) {
       const actionRes = await instance.invokeAction(
         options.sampleAction.actionId,
         options.sampleAction.payload,
       );
-      ConnectorActionResultSchema.parse(actionRes);
+      assertValidConnectorActionResult(actionRes);
+      assertValidConnectorSnapshot(instance.getSnapshot());
     }
 
-    if (manifest.capabilities.diagnostics && typeof instance.exportDiagnostics === "function") {
-      const diag = await instance.exportDiagnostics();
+    if (options.authLifecycle) {
+      const signInRes = assertValidConnectorActionResult(
+        await instance.invokeAction(
+          options.authLifecycle.signInActionId,
+          options.authLifecycle.signInPayload,
+        ),
+      );
+      assert.equal(signInRes.ok, true, "authLifecycle.signInActionId must return ok: true");
+      const signedInSnap = assertValidConnectorSnapshot(instance.getSnapshot());
+      if (options.authLifecycle.expectedSignedInStatuses?.length) {
+        assert.ok(
+          options.authLifecycle.expectedSignedInStatuses.includes(signedInSnap.status),
+          `Expected status after sign-in to be one of [${options.authLifecycle.expectedSignedInStatuses.join(", ")}], got "${signedInSnap.status}"`,
+        );
+      }
+      if (options.authLifecycle.signOutActionId) {
+        const signOutRes = assertValidConnectorActionResult(
+          await instance.invokeAction(
+            options.authLifecycle.signOutActionId,
+            options.authLifecycle.signOutPayload,
+          ),
+        );
+        assert.equal(signOutRes.ok, true, "authLifecycle.signOutActionId must return ok: true");
+        const signedOutSnap = assertValidConnectorSnapshot(instance.getSnapshot());
+        if (options.authLifecycle.expectedSignedOutStatuses?.length) {
+          assert.ok(
+            options.authLifecycle.expectedSignedOutStatuses.includes(signedOutSnap.status),
+            `Expected status after sign-out to be one of [${options.authLifecycle.expectedSignedOutStatuses.join(", ")}], got "${signedOutSnap.status}"`,
+          );
+        }
+      }
+    }
+
+    if (manifest.capabilities.diagnostics) {
+      assert.equal(
+        typeof instance.exportDiagnostics,
+        "function",
+        "Outgoing plugin declaring capabilities.diagnostics=true must implement exportDiagnostics()",
+      );
+      const diag = await instance.exportDiagnostics!();
       SanitizedDiagnosticsSnapshotSchema.parse(diag);
+      const serialized = JSON.stringify(diag);
+      assert.ok(
+        !serialized.includes(syntheticText),
+        "exportDiagnostics() must not leak raw message text",
+      );
+      for (const forbidden of options.forbiddenDiagnosticSubstrings ?? []) {
+        assert.ok(
+          !serialized.includes(forbidden),
+          "exportDiagnostics() must not leak forbidden content or secrets",
+        );
+      }
     }
 
-    unsubscribeState();
-    const stateCountAtUnsubscribe = stateEvents.length;
+    unsubscribeStateA();
+    const stateCountAAtUnsubscribe = stateEventsA.length;
     await instance.stop();
     // stop() must be idempotent
     await instance.stop();
+    assertValidConnectorSnapshot(instance.getSnapshot());
     assert.equal(
-      stateEvents.length,
-      stateCountAtUnsubscribe,
+      stateEventsA.length,
+      stateCountAAtUnsubscribe,
       "Unsubscribed onStateChanged listener must not receive events after unsubscribe",
     );
+    unsubscribeStateB();
   } finally {
     ctxHandle?.cleanup();
   }

@@ -131,6 +131,20 @@ export class ConnectorRouter {
     this.outgoingInstances.delete(outgoingId);
   }
 
+  removeRoute(incomingId: string, outgoingId: string): boolean {
+    const key = makeRouteKey(incomingId, outgoingId);
+    const existing = this.routes.get(key);
+    if (!existing) {
+      return false;
+    }
+    existing.enabled = false;
+    existing.queue.length = 0;
+    existing.queuedEvents = 0;
+    this.routes.delete(key);
+    this.scheduleRouteChangeNotification();
+    return true;
+  }
+
   configureRoutes(routes: readonly RouteConfigEntry[]): void {
     for (const entry of routes) {
       this.setRouteEnabled(entry.incomingId, entry.outgoingId, entry.enabled);
