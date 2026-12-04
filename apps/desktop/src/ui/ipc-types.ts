@@ -1,36 +1,40 @@
 import type {
-  ExportDiagnosticsResult as TextingDiagnosticsResult,
-  TextingControlUiState,
-} from "@mnevie/channel-texting";
-import type {
-  RequestPairingCodeResult as WhatsAppPairingCodeResult,
-  WhatsAppControlUiState,
-} from "@mnevie/channel-whatsapp";
-import type { PlatformKind, UpdaterStatusEvent } from "@mnevie/connector-kit/platform";
+  ConnectorActionResult,
+  ConnectorDirection,
+  ConnectorPluginManifest,
+  ConnectorSnapshot,
+  IncomingFilterState,
+  PlatformKind,
+  RouteStatusView,
+} from "@mnevie/connector-core/ui";
+import type { SanitizedDiagnosticsSnapshot } from "@mnevie/connector-kit/diagnostics";
+import type { UpdaterStatusEvent } from "@mnevie/connector-kit/platform";
 
 export type DesktopNavView =
-  | "overview"
-  | "texting"
-  | "texting-filters"
-  | "whatsapp"
-  | "whatsapp-filters"
-  | "diagnostics";
+  | { kind: "overview" }
+  | { kind: "connector"; direction: ConnectorDirection; id: string }
+  | { kind: "filters"; id: string }
+  | { kind: "diagnostics" };
 
-export type DesktopDiagnosticsScope = "all" | "texting" | "whatsapp";
+export type DesktopDiagnosticsScope = string;
 
-export interface DesktopChannelSlot<TState> {
+export interface ConnectorSlotState {
+  manifest: ConnectorPluginManifest;
+  enabled: boolean;
   available: boolean;
   unavailableReason: string | null;
-  state: TState | null;
+  snapshot: ConnectorSnapshot | null;
+  filterState?: IncomingFilterState | null;
 }
 
-export interface DesktopControlUiState {
+export interface AppUiState {
   appName: string;
   appVersion: string;
   platform: PlatformKind;
   updaterStatus: UpdaterStatusEvent;
-  texting: DesktopChannelSlot<TextingControlUiState>;
-  whatsapp: DesktopChannelSlot<WhatsAppControlUiState>;
+  incoming: readonly ConnectorSlotState[];
+  outgoing: readonly ConnectorSlotState[];
+  routes: readonly RouteStatusView[];
   lastError: string | null;
 }
 
@@ -42,67 +46,44 @@ export interface ExportDesktopDiagnosticsResult {
     appVersion: string;
     platform: PlatformKind;
     exportedAtIso: string;
-    channels: {
-      texting?: TextingDiagnosticsResult["snapshot"];
-      whatsapp?: TextingDiagnosticsResult["snapshot"];
-    };
+    incoming: Record<string, SanitizedDiagnosticsSnapshot>;
+    outgoing: Record<string, SanitizedDiagnosticsSnapshot>;
   };
 }
 
-export interface MnevieDesktopBridge {
-  getState(): Promise<DesktopControlUiState>;
-  onStateChanged(listener: (state: DesktopControlUiState) => void): () => void;
+export interface MessagingConnectorBridge {
+  getState(): Promise<AppUiState>;
+  onStateChanged(listener: (state: AppUiState) => void): () => void;
   onNavigateView(listener: (view: DesktopNavView) => void): () => void;
 
-  // App-wide controls
-  checkForUpdates(): Promise<DesktopControlUiState>;
-  downloadAndInstallUpdate(): Promise<DesktopControlUiState>;
+  invokeAction(
+    direction: ConnectorDirection,
+    connectorId: string,
+    actionId: string,
+    payload?: Record<string, unknown>,
+  ): Promise<ConnectorActionResult>;
+
+  filters: {
+    setMode(connectorId: string, mode: "opt_out" | "opt_in"): Promise<AppUiState>;
+    toggleExcluded(
+      connectorId: string,
+      externalId: string,
+      excluded: boolean,
+    ): Promise<AppUiState>;
+    toggleAttachments(
+      connectorId: string,
+      externalId: string,
+      enabled: boolean,
+    ): Promise<AppUiState>;
+    refreshChats(connectorId: string): Promise<AppUiState>;
+  };
+
+  routes: {
+    setEnabled(incomingId: string, outgoingId: string, enabled: boolean): Promise<AppUiState>;
+  };
+
+  checkForUpdates(): Promise<AppUiState>;
+  downloadAndInstallUpdate(): Promise<AppUiState>;
   quitAndInstallUpdate(): Promise<void>;
   exportDiagnostics(scope: DesktopDiagnosticsScope): Promise<ExportDesktopDiagnosticsResult>;
-  openWebChannelSettings(): Promise<void>;
-
-  // Apple Messages (Texting) controls
-  textingProbeFullDiskAccess(): Promise<DesktopControlUiState>;
-  textingOpenFullDiskAccessSettings(): Promise<void>;
-  textingRequestContactsAccess(): Promise<DesktopControlUiState>;
-  textingOpenContactsSettings(): Promise<void>;
-  textingSkipContacts(): Promise<DesktopControlUiState>;
-  textingSignInMnevie(): Promise<DesktopControlUiState>;
-  textingTakeOverHere(): Promise<DesktopControlUiState>;
-  textingSetSyncSettings(input: {
-    mode: "live" | "backfill";
-    backfillDays?: number;
-  }): Promise<DesktopControlUiState>;
-  textingSetLocalFilterMode(filterMode: "opt_out" | "opt_in"): Promise<DesktopControlUiState>;
-  textingToggleChatExcluded(externalId: string, excluded: boolean): Promise<DesktopControlUiState>;
-  textingToggleChatAttachments(externalId: string, enabled: boolean): Promise<DesktopControlUiState>;
-  textingRefreshChats(): Promise<DesktopControlUiState>;
-  textingRefreshPolicy(): Promise<DesktopControlUiState>;
-  textingPauseCapture(): Promise<DesktopControlUiState>;
-  textingResumeCapture(): Promise<DesktopControlUiState>;
-  textingDisconnectAndUnlink(): Promise<DesktopControlUiState>;
-
-  // WhatsApp controls
-  whatsappAcceptRiskDisclosure(): Promise<DesktopControlUiState>;
-  whatsappSignInMnevie(): Promise<DesktopControlUiState>;
-  whatsappStartPairing(options?: { pairingCodeMode?: boolean }): Promise<DesktopControlUiState>;
-  whatsappRequestPairingCode(phoneNumber: string): Promise<{
-    code: string;
-    state: DesktopControlUiState;
-  }>;
-  whatsappRelink(): Promise<DesktopControlUiState>;
-  whatsappSetSyncSettings(input: {
-    mode: "live" | "backfill";
-    backfillDays?: number;
-  }): Promise<DesktopControlUiState>;
-  whatsappSetLocalFilterMode(filterMode: "opt_out" | "opt_in"): Promise<DesktopControlUiState>;
-  whatsappToggleChatExcluded(externalId: string, excluded: boolean): Promise<DesktopControlUiState>;
-  whatsappToggleChatAttachments(externalId: string, enabled: boolean): Promise<DesktopControlUiState>;
-  whatsappRefreshPolicy(): Promise<DesktopControlUiState>;
-  whatsappPauseCapture(): Promise<DesktopControlUiState>;
-  whatsappResumeCapture(): Promise<DesktopControlUiState>;
-  whatsappDisconnectAndUnlink(): Promise<DesktopControlUiState>;
-  whatsappTakeOverHere(): Promise<DesktopControlUiState>;
 }
-
-export type { WhatsAppPairingCodeResult };

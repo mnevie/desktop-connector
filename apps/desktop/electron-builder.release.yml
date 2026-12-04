@@ -11,7 +11,7 @@ files:
   - dist/**
   - package.json
 extraResources:
-  - from: ../../packages/channel-texting/dist/native
+  - from: ../../packages/incoming-apple-messages/dist/native
     to: native
 extraMetadata:
   main: dist/main.js

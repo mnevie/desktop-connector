@@ -1,0 +1,41 @@
+{
+  "incoming": [
+    {
+      "id": "apple-messages",
+      "package": "@mnevie/incoming-apple-messages",
+      "enabled": true,
+      "config": {
+        "watchChatDb": true
+      }
+    },
+    {
+      "id": "whatsapp",
+      "package": "@mnevie/incoming-whatsapp",
+      "enabled": true,
+      "config": {}
+    }
+  ],
+  "outgoing": [
+    {
+      "id": "mnevie",
+      "package": "@mnevie/outgoing-mnevie",
+      "enabled": true,
+      "config": {
+        "ingestBaseUrl": "https://ingest.mnevie.com",
+        "authBaseUrl": "https://mnevie.com"
+      }
+    }
+  ],
+  "routes": [
+    {
+      "incomingId": "apple-messages",
+      "outgoingId": "mnevie",
+      "enabled": true
+    },
+    {
+      "incomingId": "whatsapp",
+      "outgoingId": "mnevie",
+      "enabled": true
+    }
+  ]
+}

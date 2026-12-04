@@ -10,8 +10,8 @@ export const ALLOWED_MNEVIE_PACKAGES = new Set([
   "@mnevie/connector-kit",
   "@mnevie/connector-core",
   "@mnevie/outgoing-mnevie",
-  "@mnevie/channel-texting",
-  "@mnevie/channel-whatsapp",
+  "@mnevie/incoming-apple-messages",
+  "@mnevie/incoming-whatsapp",
   "@mnevie/messaging-connector",
 ]);
 
@@ -69,11 +69,17 @@ const FORBIDDEN_CONTENT_PATTERNS = [
   },
   {
     label: "internal mnevie host",
-    regex: new RegExp(`(?:${["mnevie", "internal"].join("\\.")}|https?:\\/\\/[^/\\s"']+\\.internal\\b)`, "i"),
+    regex: new RegExp(
+      `(?:${["mnevie", "internal"].join("\\.")}|https?:\\/\\/[^/\\s"']+\\.internal\\b)`,
+      "i",
+    ),
   },
   {
     label: "hardcoded GCP project ID",
-    regex: new RegExp(`(?:${["mnevie-prod", "d9e7"].join("-")}|${["mnevie", "staging"].join("-")})`, "i"),
+    regex: new RegExp(
+      `(?:${["mnevie-prod", "d9e7"].join("-")}|${["mnevie", "staging"].join("-")})`,
+      "i",
+    ),
   },
   {
     label: "RFC1918 cluster IP",
@@ -81,7 +87,9 @@ const FORBIDDEN_CONTENT_PATTERNS = [
   },
   {
     label: "Mnevie ingestion token literal",
-    regex: new RegExp(`\\b(?:${["mnevie", "ing"].join("_")}|${["mnevie", "wi"].join("_")})_[A-Za-z0-9_-]{12,}`),
+    regex: new RegExp(
+      `\\b(?:${["mnevie", "ing"].join("_")}|${["mnevie", "wi"].join("_")})_[A-Za-z0-9_-]{12,}`,
+    ),
   },
   {
     label: "private key material",
@@ -97,7 +105,10 @@ const FORBIDDEN_CONTENT_PATTERNS = [
   },
   {
     label: "personal email PII",
-    regex: new RegExp(`[A-Za-z0-9._%+-]+@(?:${["gmail", "yahoo", "icloud", "hotmail"].join("|")})\\.com\\b`, "i"),
+    regex: new RegExp(
+      `[A-Za-z0-9._%+-]+@(?:${["gmail", "yahoo", "icloud", "hotmail"].join("|")})\\.com\\b`,
+      "i",
+    ),
   },
 ];
 
@@ -108,7 +119,7 @@ const LEGACY_JID_PATTERNS = [
   },
 ];
 
-const TEXTING_FORBIDDEN_IN_WHATSAPP = [
+const APPLE_MESSAGES_INTERNALS_PATTERNS = [
   {
     label: "Apple Messages chat.db reference",
     regex: /chat\.db/i,
@@ -136,7 +147,9 @@ function walkFiles(dir, root) {
   for (const entry of entries) {
     if (entry.name === "node_modules" || IGNORED_DIRS.has(entry.name)) {
       if (entry.name !== "node_modules" && entry.isSymbolicLink()) {
-        throw new Error(`Symbolic link forbidden in OSS repo: ${normalizeRel(root, path.join(dir, entry.name))}`);
+        throw new Error(
+          `Symbolic link forbidden in OSS repo: ${normalizeRel(root, path.join(dir, entry.name))}`,
+        );
       }
       continue;
     }
@@ -161,19 +174,36 @@ function isTextScanTarget(file) {
   return TEXT_EXTENSIONS.has(path.extname(file));
 }
 
+function isAppleMessagesInternalsScanTarget(relFile) {
+  if (relFile.startsWith("packages/incoming-apple-messages/")) {
+    return false;
+  }
+  return (
+    relFile.startsWith("packages/incoming-") ||
+    relFile.startsWith("packages/outgoing-") ||
+    relFile.startsWith("packages/connector-core/") ||
+    relFile.startsWith("apps/desktop/src/")
+  );
+}
+
+function isLegacyJidScanTarget(relFile) {
+  if (relFile.startsWith("packages/incoming-whatsapp/")) {
+    return false;
+  }
+  return (
+    relFile.startsWith("packages/incoming-") ||
+    relFile.startsWith("packages/outgoing-") ||
+    relFile.startsWith("packages/connector-core/") ||
+    relFile.startsWith("apps/desktop/src/")
+  );
+}
+
 function checkPackageNameAllowed(pkgName, relFile) {
   if (!pkgName) return;
   if (FORBIDDEN_APP_NAMES.has(pkgName)) {
     throw new Error(`Forbidden internal mnevie/app reference in ${relFile}: ${pkgName}`);
   }
-  const inTexting = relFile.startsWith("packages/channel-texting/");
-  if (inTexting && (FORBIDDEN_BAILEYS_PACKAGES.has(pkgName) || pkgName.toLowerCase().includes("baileys") || pkgName === "@mnevie/channel-whatsapp")) {
-    throw new Error(`Forbidden WhatsApp/Baileys dependency in ${relFile}: ${pkgName}`);
-  }
-  const inWhatsapp = relFile.startsWith("packages/channel-whatsapp/");
-  if (inWhatsapp && pkgName === "@mnevie/channel-texting") {
-    throw new Error(`Forbidden channel-texting dependency in ${relFile}: ${pkgName}`);
-  }
+
   const inConnectorCore = relFile.startsWith("packages/connector-core/");
   if (
     inConnectorCore &&
@@ -184,6 +214,29 @@ function checkPackageNameAllowed(pkgName, relFile) {
   ) {
     throw new Error(`Forbidden plugin/client dependency in ${relFile}: ${pkgName}`);
   }
+
+  const incomingDirMatch = relFile.match(/^packages\/(incoming-[^/]+)\//);
+  if (incomingDirMatch) {
+    const incomingPkgDir = incomingDirMatch[1];
+    const ownNpmPkg = `@mnevie/${incomingPkgDir}`;
+    if (
+      pkgName === "@mnevie/ingestion-client" ||
+      pkgName.startsWith("@mnevie/outgoing-") ||
+      pkgName.startsWith("@mnevie/channel-") ||
+      (pkgName.startsWith("@mnevie/incoming-") && pkgName !== ownNpmPkg)
+    ) {
+      throw new Error(
+        `Forbidden outgoing/client/cross-incoming dependency in ${relFile}: ${pkgName}`,
+      );
+    }
+    if (
+      incomingPkgDir !== "incoming-whatsapp" &&
+      (FORBIDDEN_BAILEYS_PACKAGES.has(pkgName) || pkgName.toLowerCase().includes("baileys"))
+    ) {
+      throw new Error(`Forbidden WhatsApp/Baileys dependency in ${relFile}: ${pkgName}`);
+    }
+  }
+
   const outgoingDirMatch = relFile.match(/^packages\/(outgoing-[^/]+)\//);
   if (outgoingDirMatch) {
     const ownNpmPkg = `@mnevie/${outgoingDirMatch[1]}`;
@@ -197,6 +250,21 @@ function checkPackageNameAllowed(pkgName, relFile) {
       throw new Error(`Forbidden incoming/cross-outgoing dependency in ${relFile}: ${pkgName}`);
     }
   }
+
+  const inDesktopRuntimeOrUi =
+    relFile.startsWith("apps/desktop/src/runtime/") ||
+    relFile.startsWith("apps/desktop/src/ui/");
+  if (
+    inDesktopRuntimeOrUi &&
+    (pkgName.startsWith("@mnevie/incoming-") ||
+      pkgName.startsWith("@mnevie/outgoing-") ||
+      pkgName.startsWith("@mnevie/channel-"))
+  ) {
+    throw new Error(
+      `Static plugin import forbidden in ${relFile} (load dynamically via PluginLoader): ${pkgName}`,
+    );
+  }
+
   if (pkgName.startsWith("@mnevie/") && !ALLOWED_MNEVIE_PACKAGES.has(pkgName)) {
     throw new Error(`Forbidden private @mnevie package in ${relFile}: ${pkgName}`);
   }
@@ -209,7 +277,12 @@ export function checkBoundaries(root = ROOT) {
   for (const pkgFile of packageJsonFiles) {
     const relPkg = normalizeRel(root, pkgFile);
     const pkg = JSON.parse(fs.readFileSync(pkgFile, "utf8"));
-    for (const section of ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"]) {
+    for (const section of [
+      "dependencies",
+      "devDependencies",
+      "optionalDependencies",
+      "peerDependencies",
+    ]) {
       for (const [dep, version] of Object.entries(pkg[section] ?? {})) {
         checkPackageNameAllowed(dep, relPkg);
         if (/^(file:|link:)/.test(String(version))) {
@@ -234,10 +307,9 @@ export function checkBoundaries(root = ROOT) {
       )) {
         const spec = match[1];
         if (!spec) continue;
-        // Ban deep relative cross-package imports (e.g. ../../packages/connector-core, ../../incoming-*)
         if (spec.startsWith(".")) {
           if (
-            /(?:^|\/)packages\/(?:connector-core|incoming-[^/]+|outgoing-[^/]+|channel-(?:texting|whatsapp))(?:\/|$)/.test(
+            /(?:^|\/)packages\/(?:connector-core|incoming-[^/]+|outgoing-[^/]+)(?:\/|$)/.test(
               spec,
             )
           ) {
@@ -247,7 +319,7 @@ export function checkBoundaries(root = ROOT) {
             path.posix.join(path.posix.dirname(relFile), spec),
           );
           const targetPkgMatch = resolvedTarget.match(
-            /^packages\/(connector-core|incoming-[^/]+|outgoing-[^/]+|channel-(?:texting|whatsapp))(?:\/|$)/,
+            /^packages\/(connector-core|incoming-[^/]+|outgoing-[^/]+)(?:\/|$)/,
           );
           if (targetPkgMatch) {
             const targetPkgDir = `packages/${targetPkgMatch[1]}/`;
@@ -256,7 +328,14 @@ export function checkBoundaries(root = ROOT) {
             }
           }
         }
-        if (spec.startsWith(".") || spec.startsWith("/") || spec.startsWith("node:") || spec.includes("${")) continue;
+        if (
+          spec.startsWith(".") ||
+          spec.startsWith("/") ||
+          spec.startsWith("node:") ||
+          spec.includes("${")
+        ) {
+          continue;
+        }
         const pkgName = spec.startsWith("@")
           ? spec.split("/").slice(0, 2).join("/")
           : spec.split("/")[0];
@@ -273,7 +352,7 @@ export function checkBoundaries(root = ROOT) {
           throw new Error(`Boundary cleanliness violation (${label}) in ${relFile}: "${hit[0]}"`);
         }
       }
-      if (relFile.startsWith("packages/channel-texting/")) {
+      if (isLegacyJidScanTarget(relFile)) {
         for (const { label, regex } of LEGACY_JID_PATTERNS) {
           const hit = content.match(regex);
           if (hit) {
@@ -281,24 +360,8 @@ export function checkBoundaries(root = ROOT) {
           }
         }
       }
-      if (relFile.startsWith("packages/channel-whatsapp/") || relFile.startsWith("packages/connector-core/")) {
-        for (const { label, regex } of TEXTING_FORBIDDEN_IN_WHATSAPP) {
-          const hit = content.match(regex);
-          if (hit) {
-            throw new Error(`Boundary cleanliness violation (${label}) in ${relFile}: "${hit[0]}"`);
-          }
-        }
-      }
-      if (relFile.startsWith("packages/connector-core/") || relFile.startsWith("packages/outgoing-")) {
-        for (const { label, regex } of LEGACY_JID_PATTERNS) {
-          const hit = content.match(regex);
-          if (hit) {
-            throw new Error(`Boundary cleanliness violation (${label}) in ${relFile}: "${hit[0]}"`);
-          }
-        }
-      }
-      if (relFile.startsWith("packages/outgoing-")) {
-        for (const { label, regex } of TEXTING_FORBIDDEN_IN_WHATSAPP) {
+      if (isAppleMessagesInternalsScanTarget(relFile)) {
+        for (const { label, regex } of APPLE_MESSAGES_INTERNALS_PATTERNS) {
           const hit = content.match(regex);
           if (hit) {
             throw new Error(`Boundary cleanliness violation (${label}) in ${relFile}: "${hit[0]}"`);
@@ -308,7 +371,9 @@ export function checkBoundaries(root = ROOT) {
       for (const hit of content.matchAll(E164_PHONE_REGEX)) {
         const phone = hit[0];
         if (!phone.startsWith("+1555") && !phone.startsWith("+1000")) {
-          throw new Error(`Boundary cleanliness violation (non-synthetic E.164 phone PII) in ${relFile}: "${phone}"`);
+          throw new Error(
+            `Boundary cleanliness violation (non-synthetic E.164 phone PII) in ${relFile}: "${phone}"`,
+          );
         }
       }
     }

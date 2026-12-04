@@ -1,84 +1,1141 @@
 import type {
-  DesktopControlUiState,
-  DesktopDiagnosticsScope,
+  ConnectorActionResult,
+  ConnectorDirection,
+  ConnectorSnapshot,
+  IncomingFilterState,
+  RouteStatusView,
+  UiActionButton,
+  UiBlock,
+  UiFormField,
+} from "@mnevie/connector-core/ui";
+import type {
+  AppUiState,
+  ConnectorSlotState,
   DesktopNavView,
-  MnevieDesktopBridge,
+  MessagingConnectorBridge,
 } from "./ipc-types.js";
 
 declare global {
   interface Window {
-    mnevieDesktop: MnevieDesktopBridge;
+    messagingConnector: MessagingConnectorBridge;
   }
 }
 
-const bridge = window.mnevieDesktop;
-let currentState: DesktopControlUiState | null = null;
-let txtSearch = "";
-let waSearch = "";
+const SAFE_QR_DATA_URL_REGEX =
+  /^data:image\/(?:png|jpeg|webp|svg\+xml);base64,[A-Za-z0-9+/=]+$/i;
+
+const bridge = window.messagingConnector;
+
+let currentState: AppUiState | null = null;
+let activeView: DesktopNavView = { kind: "overview" };
+const filterSearchByConnector = new Map<string, string>();
+const formDrafts = new Map<string, Record<string, string | number | boolean>>();
+const actionFeedbackByConnector = new Map<
+  string,
+  { tone: "ok" | "error"; message: string }
+>();
+
+interface PendingConfirmation {
+  key: string;
+  direction: ConnectorDirection;
+  connectorId: string;
+  action: UiActionButton;
+}
+
+let pendingConfirm: PendingConfirmation | null = null;
+let selectedDiagScope = "all";
+let lastDiagFilePath = "";
 let lastDiagJson = "";
+let uiTransientError: string | null = null;
 
-function setVisible(el: Element | null, show: boolean): void {
-  if (!el) return;
-  el.classList.toggle("hidden", !show);
+function reportAsyncUiError(err: unknown): void {
+  uiTransientError = err instanceof Error ? err.message : String(err);
+  if (currentState) {
+    render(currentState);
+    return;
+  }
+  const globalErr = document.getElementById("global-error-banner");
+  if (globalErr) {
+    globalErr.textContent = uiTransientError;
+    globalErr.classList.remove("hidden");
+  }
 }
 
-function setText(id: string, value: string): void {
+function handleBridgeStateUpdate(nextState: AppUiState): void {
+  uiTransientError = null;
+  render(nextState);
+}
+
+interface FocusSnapshot {
+  focusKey: string;
+  selectionStart: number | null;
+  selectionEnd: number | null;
+}
+
+function captureFocusSnapshot(): FocusSnapshot | null {
+  const active = document.activeElement;
+  if (!(active instanceof HTMLElement)) {
+    return null;
+  }
+  const focusKey = active.dataset["focusKey"];
+  if (!focusKey) {
+    return null;
+  }
+  let selectionStart: number | null = null;
+  let selectionEnd: number | null = null;
+  if (active instanceof HTMLInputElement) {
+    try {
+      selectionStart = active.selectionStart;
+      selectionEnd = active.selectionEnd;
+    } catch {
+      selectionStart = null;
+      selectionEnd = null;
+    }
+  }
+  return { focusKey, selectionStart, selectionEnd };
+}
+
+function restoreFocusSnapshot(snapshot: FocusSnapshot | null): void {
+  if (!snapshot) {
+    return;
+  }
+  const allKeyed = document.querySelectorAll<HTMLElement>("[data-focus-key]");
+  for (const el of allKeyed) {
+    if (el.dataset["focusKey"] === snapshot.focusKey) {
+      el.focus();
+      if (
+        el instanceof HTMLInputElement &&
+        snapshot.selectionStart !== null &&
+        snapshot.selectionEnd !== null
+      ) {
+        try {
+          el.setSelectionRange(snapshot.selectionStart, snapshot.selectionEnd);
+        } catch {
+          // Ignore selection restoration for non-text input types.
+        }
+      }
+      break;
+    }
+  }
+}
+
+function isSameNavView(a: DesktopNavView, b: DesktopNavView): boolean {
+  if (a.kind !== b.kind) {
+    return false;
+  }
+  if (a.kind === "overview" && b.kind === "overview") {
+    return true;
+  }
+  if (a.kind === "diagnostics" && b.kind === "diagnostics") {
+    return true;
+  }
+  if (a.kind === "filters" && b.kind === "filters") {
+    return a.id === b.id;
+  }
+  if (a.kind === "connector" && b.kind === "connector") {
+    return a.direction === b.direction && a.id === b.id;
+  }
+  return false;
+}
+
+function navigateTo(view: DesktopNavView): void {
+  activeView = view;
+  pendingConfirm = null;
+  uiTransientError = null;
+  if (currentState) {
+    render(currentState);
+  }
+}
+
+function setTextById(id: string, value: string): void {
   const el = document.getElementById(id);
-  if (el) el.textContent = value;
+  if (el) {
+    el.textContent = value;
+  }
 }
 
-function setActiveView(view: DesktopNavView): void {
-  document.querySelectorAll<HTMLElement>("[data-nav]").forEach((btn) => {
-    btn.classList.toggle("active", btn.dataset.nav === view);
-  });
-  document.querySelectorAll<HTMLElement>(".view-panel").forEach((panel) => {
-    panel.classList.toggle("hidden", panel.id !== `view-${view}`);
-  });
+function createBadge(status: string, label: string): HTMLElement {
+  const badge = document.createElement("span");
+  badge.className = "badge";
+  badge.setAttribute("data-status", status);
+  badge.textContent = label;
+  return badge;
 }
 
-function renderChatList(
-  containerId: string,
-  chats: Array<{
-    externalId: string;
-    type: string;
-    title: string | null;
-    lastActivityIso: string;
-    effectiveExcluded: boolean;
-    effectiveAttachmentsEnabled: boolean;
-  }>,
-  search: string,
-  onToggleExcluded: (externalId: string, excluded: boolean) => void,
-  onToggleAttachments: (externalId: string, enabled: boolean) => void,
+function slotStatusText(slot: ConnectorSlotState): { status: string; label: string } {
+  if (slot.snapshot) {
+    return {
+      status: slot.snapshot.status,
+      label: slot.snapshot.statusLabel,
+    };
+  }
+  if (!slot.enabled) {
+    return { status: "disconnected", label: "Disabled" };
+  }
+  return { status: "unavailable", label: "Unavailable" };
+}
+
+function createActionButton(
+  direction: ConnectorDirection,
+  connectorId: string,
+  action: UiActionButton,
+  confirmContextKey: string,
+): HTMLButtonElement {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "btn";
+  if (action.variant === "primary") {
+    btn.classList.add("primary");
+  } else if (action.variant === "danger") {
+    btn.classList.add("danger");
+  }
+  btn.textContent = action.label;
+  btn.disabled = Boolean(action.disabled);
+  btn.dataset["focusKey"] = `action:${confirmContextKey}:${action.actionId}`;
+  btn.addEventListener("click", () => {
+    if (action.confirmPrompt) {
+      pendingConfirm = {
+        key: `${direction}:${connectorId}:${confirmContextKey}:${action.actionId}`,
+        direction,
+        connectorId,
+        action,
+      };
+      if (currentState) {
+        render(currentState);
+      }
+      return;
+    }
+    void executeConnectorAction(direction, connectorId, action.actionId, action.payload);
+  });
+  return btn;
+}
+
+async function executeConnectorAction(
+  direction: ConnectorDirection,
+  connectorId: string,
+  actionId: string,
+  payload?: Record<string, unknown>,
+  clearDraftKey?: string,
+): Promise<ConnectorActionResult> {
+  const feedbackKey = `${direction}:${connectorId}`;
+  try {
+    const res = await bridge.invokeAction(direction, connectorId, actionId, payload);
+    if (res.ok) {
+      if (clearDraftKey) {
+        formDrafts.delete(clearDraftKey);
+      }
+      actionFeedbackByConnector.delete(feedbackKey);
+    } else {
+      actionFeedbackByConnector.set(feedbackKey, {
+        tone: "error",
+        message: res.errorMessage ?? res.errorCode ?? "Action failed.",
+      });
+    }
+    const nextState = await bridge.getState();
+    render(nextState);
+    return res;
+  } catch (err) {
+    actionFeedbackByConnector.set(feedbackKey, {
+      tone: "error",
+      message: err instanceof Error ? err.message : String(err),
+    });
+    if (currentState) {
+      render(currentState);
+    }
+    return {
+      ok: false,
+      errorCode: "action_invoke_failed",
+      errorMessage: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+function renderInlineConfirmationBanner(confirm: PendingConfirmation): HTMLElement {
+  const banner = document.createElement("div");
+  banner.className = "banner danger";
+  banner.setAttribute("role", "alertdialog");
+  banner.setAttribute("aria-label", "Confirm action");
+
+  const title = document.createElement("div");
+  title.className = "banner-title";
+  title.textContent = `Confirm: ${confirm.action.label}`;
+
+  const body = document.createElement("div");
+  body.className = "banner-body";
+  body.textContent = confirm.action.confirmPrompt ?? "Are you sure you want to continue?";
+
+  const actions = document.createElement("div");
+  actions.className = "banner-actions";
+
+  const confirmBtn = document.createElement("button");
+  confirmBtn.type = "button";
+  confirmBtn.className = confirm.action.variant === "primary" ? "btn primary" : "btn danger";
+  confirmBtn.textContent = confirm.action.label;
+  confirmBtn.dataset["focusKey"] = `confirm-yes:${confirm.key}`;
+  confirmBtn.addEventListener("click", () => {
+    const target = confirm;
+    pendingConfirm = null;
+    void executeConnectorAction(
+      target.direction,
+      target.connectorId,
+      target.action.actionId,
+      target.action.payload,
+    );
+  });
+
+  const cancelBtn = document.createElement("button");
+  cancelBtn.type = "button";
+  cancelBtn.className = "btn";
+  cancelBtn.textContent = "Cancel";
+  cancelBtn.dataset["focusKey"] = `confirm-no:${confirm.key}`;
+  cancelBtn.addEventListener("click", () => {
+    pendingConfirm = null;
+    if (currentState) {
+      render(currentState);
+    }
+  });
+
+  actions.append(confirmBtn, cancelBtn);
+  banner.append(title, body, actions);
+  return banner;
+}
+
+function renderSidebar(state: AppUiState): void {
+  setTextById("brand-title", state.appName);
+  setTextById("sidebar-meta", `v${state.appVersion} · ${state.platform}`);
+
+  const navList = document.getElementById("nav-list");
+  if (!navList) {
+    return;
+  }
+
+  const fragment = document.createDocumentFragment();
+
+  const overviewBtn = document.createElement("button");
+  overviewBtn.type = "button";
+  overviewBtn.className = "nav-item";
+  overviewBtn.dataset["focusKey"] = "nav:overview";
+  if (isSameNavView(activeView, { kind: "overview" })) {
+    overviewBtn.classList.add("active");
+  }
+  overviewBtn.textContent = "Overview";
+  overviewBtn.addEventListener("click", () => navigateTo({ kind: "overview" }));
+  fragment.appendChild(overviewBtn);
+
+  const appendConnectorGroup = (
+    heading: string,
+    direction: ConnectorDirection,
+    slots: readonly ConnectorSlotState[],
+  ): void => {
+    if (slots.length === 0) {
+      return;
+    }
+    const label = document.createElement("div");
+    label.className = "nav-section-label";
+    label.textContent = heading;
+    fragment.appendChild(label);
+
+    for (const slot of slots) {
+      const id = slot.manifest.id;
+      const view: DesktopNavView = { kind: "connector", direction, id };
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "nav-item";
+      btn.dataset["focusKey"] = `nav:${direction}:${id}`;
+      if (isSameNavView(activeView, view)) {
+        btn.classList.add("active");
+      }
+
+      const left = document.createElement("span");
+      left.className = "nav-dot-wrap";
+      const dot = document.createElement("span");
+      dot.className = "dot";
+      const st = slotStatusText(slot);
+      dot.setAttribute("data-status", st.status);
+      const nameSpan = document.createElement("span");
+      nameSpan.className = "nav-label-text";
+      nameSpan.textContent = slot.manifest.displayName;
+      left.append(dot, nameSpan);
+      btn.appendChild(left);
+
+      if (!slot.available) {
+        const pill = document.createElement("span");
+        pill.className = "count-pill";
+        pill.textContent = slot.enabled ? slot.manifest.platforms.join("/") : "off";
+        btn.appendChild(pill);
+      }
+
+      btn.addEventListener("click", () => navigateTo(view));
+      fragment.appendChild(btn);
+
+      if (
+        direction === "incoming" &&
+        slot.available &&
+        slot.manifest.capabilities.chatFilters === true
+      ) {
+        const filterView: DesktopNavView = { kind: "filters", id };
+        const filterBtn = document.createElement("button");
+        filterBtn.type = "button";
+        filterBtn.className = "nav-item nav-sub";
+        filterBtn.dataset["focusKey"] = `nav:filters:${id}`;
+        if (isSameNavView(activeView, filterView)) {
+          filterBtn.classList.add("active");
+        }
+        const fLabel = document.createElement("span");
+        fLabel.textContent = "Filters";
+        const pill = document.createElement("span");
+        pill.className = "count-pill";
+        pill.textContent = String(slot.filterState?.includedCount ?? 0);
+        filterBtn.append(fLabel, pill);
+        filterBtn.addEventListener("click", () => navigateTo(filterView));
+        fragment.appendChild(filterBtn);
+      }
+    }
+  };
+
+  appendConnectorGroup("Incoming", "incoming", state.incoming);
+  appendConnectorGroup("Outgoing", "outgoing", state.outgoing);
+
+  const appLabel = document.createElement("div");
+  appLabel.className = "nav-section-label";
+  appLabel.textContent = "App";
+  fragment.appendChild(appLabel);
+
+  const diagBtn = document.createElement("button");
+  diagBtn.type = "button";
+  diagBtn.className = "nav-item";
+  diagBtn.dataset["focusKey"] = "nav:diagnostics";
+  if (isSameNavView(activeView, { kind: "diagnostics" })) {
+    diagBtn.classList.add("active");
+  }
+  diagBtn.textContent = "Updates & Diagnostics";
+  diagBtn.addEventListener("click", () => navigateTo({ kind: "diagnostics" }));
+  fragment.appendChild(diagBtn);
+
+  navList.replaceChildren(fragment);
+}
+
+function renderOverviewCard(
+  direction: ConnectorDirection,
+  slot: ConnectorSlotState,
+): HTMLElement {
+  const card = document.createElement("div");
+  card.className = "card";
+
+  const header = document.createElement("div");
+  header.className = "card-header";
+  const titleWrap = document.createElement("div");
+  const h2 = document.createElement("h2");
+  h2.textContent = slot.manifest.displayName;
+  const sub = document.createElement("div");
+  sub.className = "sub";
+  sub.textContent = slot.manifest.subtitle;
+  titleWrap.append(h2, sub);
+
+  const st = slotStatusText(slot);
+  header.append(titleWrap, createBadge(st.status, st.label));
+  card.appendChild(header);
+
+  if (!slot.available || !slot.snapshot) {
+    const unavail = document.createElement("div");
+    unavail.className = "sub";
+    unavail.style.margin = "10px 0";
+    unavail.textContent =
+      slot.unavailableReason ?? "This connector is unavailable on this platform.";
+    card.appendChild(unavail);
+  } else {
+    const ov = slot.snapshot.uiView.overviewCard;
+    if (ov.metrics.length > 0) {
+      const grid = document.createElement("div");
+      grid.className = "grid";
+      for (const item of ov.metrics) {
+        const metric = document.createElement("div");
+        metric.className = "metric";
+        const lbl = document.createElement("div");
+        lbl.className = "label";
+        lbl.textContent = item.label;
+        const val = document.createElement("div");
+        val.className = "val";
+        val.textContent = item.value;
+        metric.append(lbl, val);
+        grid.appendChild(metric);
+      }
+      card.appendChild(grid);
+    }
+
+    if (
+      pendingConfirm &&
+      pendingConfirm.direction === direction &&
+      pendingConfirm.connectorId === slot.manifest.id &&
+      pendingConfirm.key.startsWith(`${direction}:${slot.manifest.id}:overview:`)
+    ) {
+      card.appendChild(renderInlineConfirmationBanner(pendingConfirm));
+    }
+
+    const footerRow = document.createElement("div");
+    footerRow.className = "row";
+    footerRow.style.justifyContent = "space-between";
+
+    const leftActions = document.createElement("div");
+    leftActions.className = "row";
+    if (ov.primaryAction) {
+      leftActions.appendChild(
+        createActionButton(direction, slot.manifest.id, ov.primaryAction, "overview"),
+      );
+    }
+    if (ov.secondaryAction) {
+      leftActions.appendChild(
+        createActionButton(direction, slot.manifest.id, ov.secondaryAction, "overview"),
+      );
+    }
+
+    const rightNav = document.createElement("div");
+    rightNav.className = "row";
+    if (direction === "incoming" && slot.manifest.capabilities.chatFilters === true) {
+      const filtersBtn = document.createElement("button");
+      filtersBtn.type = "button";
+      filtersBtn.className = "btn";
+      filtersBtn.textContent = "Filters";
+      filtersBtn.dataset["focusKey"] = `ov-filters:${slot.manifest.id}`;
+      filtersBtn.addEventListener("click", () =>
+        navigateTo({ kind: "filters", id: slot.manifest.id }),
+      );
+      rightNav.appendChild(filtersBtn);
+    }
+
+    const configBtn = document.createElement("button");
+    configBtn.type = "button";
+    configBtn.className = "btn primary";
+    configBtn.textContent = "Configure →";
+    configBtn.dataset["focusKey"] = `ov-config:${direction}:${slot.manifest.id}`;
+    configBtn.addEventListener("click", () =>
+      navigateTo({ kind: "connector", direction, id: slot.manifest.id }),
+    );
+    rightNav.appendChild(configBtn);
+
+    footerRow.append(leftActions, rightNav);
+    card.appendChild(footerRow);
+  }
+
+  return card;
+}
+
+function renderRoutesSection(
+  routes: readonly RouteStatusView[],
+  state: AppUiState,
+): HTMLElement {
+  const card = document.createElement("div");
+  card.className = "card";
+
+  const h2 = document.createElement("h2");
+  h2.textContent = "Routes";
+  const sub = document.createElement("div");
+  sub.className = "sub";
+  sub.textContent = "Active message delivery paths from incoming sources to outgoing destinations.";
+  card.append(h2, sub);
+
+  const nameMap = new Map<string, string>();
+  for (const s of state.incoming) nameMap.set(`incoming:${s.manifest.id}`, s.manifest.displayName);
+  for (const s of state.outgoing) nameMap.set(`outgoing:${s.manifest.id}`, s.manifest.displayName);
+
+  const table = document.createElement("table");
+  table.className = "ui-table";
+  const thead = document.createElement("thead");
+  const headRow = document.createElement("tr");
+  for (const col of ["Incoming", "Outgoing", "Delivered", "Queued", "Enabled"]) {
+    const th = document.createElement("th");
+    th.textContent = col;
+    headRow.appendChild(th);
+  }
+  thead.appendChild(headRow);
+  table.appendChild(thead);
+
+  const tbody = document.createElement("tbody");
+  for (const route of routes) {
+    const tr = document.createElement("tr");
+    const tdIn = document.createElement("td");
+    tdIn.textContent = nameMap.get(`incoming:${route.incomingId}`) ?? route.incomingId;
+    const tdOut = document.createElement("td");
+    tdOut.textContent = nameMap.get(`outgoing:${route.outgoingId}`) ?? route.outgoingId;
+    const tdDel = document.createElement("td");
+    tdDel.textContent = String(route.deliveredEvents);
+    const tdQ = document.createElement("td");
+    tdQ.textContent = String(route.queuedEvents);
+    const tdToggle = document.createElement("td");
+
+    const label = document.createElement("label");
+    label.className = "row";
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.checked = route.enabled;
+    checkbox.dataset["focusKey"] = `route:${route.incomingId}:${route.outgoingId}`;
+    checkbox.addEventListener("change", () => {
+      void bridge.routes
+        .setEnabled(route.incomingId, route.outgoingId, checkbox.checked)
+        .then(handleBridgeStateUpdate)
+        .catch(reportAsyncUiError);
+    });
+    label.append(checkbox, document.createTextNode(route.enabled ? "Active" : "Paused"));
+    tdToggle.appendChild(label);
+
+    tr.append(tdIn, tdOut, tdDel, tdQ, tdToggle);
+    tbody.appendChild(tr);
+  }
+  table.appendChild(tbody);
+  card.appendChild(table);
+  return card;
+}
+
+function renderOverviewView(state: AppUiState): DocumentFragment {
+  const frag = document.createDocumentFragment();
+
+  const header = document.createElement("div");
+  header.className = "page-header";
+  const titleWrap = document.createElement("div");
+  const h1 = document.createElement("h1");
+  h1.textContent = "Overview";
+  const sub = document.createElement("div");
+  sub.className = "sub";
+  sub.textContent =
+    "Each connector runs with its own isolated storage, secrets, and worker lifecycle.";
+  titleWrap.append(h1, sub);
+  header.appendChild(titleWrap);
+  frag.appendChild(header);
+
+  const inHeading = document.createElement("div");
+  inHeading.className = "section-heading";
+  inHeading.textContent = "Incoming";
+  frag.appendChild(inHeading);
+
+  const inGrid = document.createElement("div");
+  inGrid.className = "cards-2col";
+  for (const slot of state.incoming) {
+    inGrid.appendChild(renderOverviewCard("incoming", slot));
+  }
+  frag.appendChild(inGrid);
+
+  const outHeading = document.createElement("div");
+  outHeading.className = "section-heading";
+  outHeading.textContent = "Outgoing";
+  frag.appendChild(outHeading);
+
+  const outGrid = document.createElement("div");
+  outGrid.className = "cards-2col";
+  for (const slot of state.outgoing) {
+    outGrid.appendChild(renderOverviewCard("outgoing", slot));
+  }
+  frag.appendChild(outGrid);
+
+  if (state.routes.length > 0) {
+    const routesHeading = document.createElement("div");
+    routesHeading.className = "section-heading";
+    routesHeading.textContent = "Routing";
+    frag.appendChild(routesHeading);
+    frag.appendChild(renderRoutesSection(state.routes, state));
+  }
+
+  return frag;
+}
+
+function getFormFieldDraftValue(
+  formKey: string,
+  field: UiFormField,
+): string | number | boolean {
+  const draft = formDrafts.get(formKey);
+  if (draft && Object.prototype.hasOwnProperty.call(draft, field.name)) {
+    return draft[field.name]!;
+  }
+  if (field.value !== undefined) {
+    return field.value;
+  }
+  if (field.type === "checkbox" || field.type === "toggle") {
+    return false;
+  }
+  if (field.type === "select" && field.options && field.options.length > 0) {
+    return field.options[0]!.value;
+  }
+  return "";
+}
+
+function setFormFieldDraftValue(
+  formKey: string,
+  fieldName: string,
+  value: string | number | boolean,
 ): void {
-  const container = document.getElementById(containerId);
-  if (!container) return;
-  const q = search.trim().toLowerCase();
-  const filtered = chats.filter((c) => {
-    if (!q) return true;
-    return (c.title ?? "").toLowerCase().includes(q) || c.externalId.toLowerCase().includes(q);
+  let draft = formDrafts.get(formKey);
+  if (!draft) {
+    draft = {};
+    formDrafts.set(formKey, draft);
+  }
+  draft[fieldName] = value;
+}
+
+function renderUiBlock(
+  direction: ConnectorDirection,
+  connectorId: string,
+  sectionId: string,
+  blockIndex: number,
+  block: UiBlock,
+): HTMLElement {
+  const contextKey = `section:${sectionId}:block:${blockIndex}`;
+
+  switch (block.type) {
+    case "banner": {
+      const banner = document.createElement("div");
+      banner.className = `banner ${block.tone}`;
+      const title = document.createElement("div");
+      title.className = "banner-title";
+      title.textContent = block.title;
+      banner.appendChild(title);
+      if (block.body) {
+        const body = document.createElement("div");
+        body.className = "banner-body";
+        body.textContent = block.body;
+        banner.appendChild(body);
+      }
+      if (block.actions && block.actions.length > 0) {
+        const row = document.createElement("div");
+        row.className = "banner-actions";
+        for (const action of block.actions) {
+          row.appendChild(createActionButton(direction, connectorId, action, contextKey));
+        }
+        banner.appendChild(row);
+      }
+      return banner;
+    }
+
+    case "metrics": {
+      const grid = document.createElement("div");
+      grid.className = "grid";
+      for (const item of block.items) {
+        const metric = document.createElement("div");
+        metric.className = "metric";
+        const lbl = document.createElement("div");
+        lbl.className = "label";
+        lbl.textContent = item.label;
+        const val = document.createElement("div");
+        val.className = "val";
+        val.textContent = item.value;
+        metric.append(lbl, val);
+        grid.appendChild(metric);
+      }
+      return grid;
+    }
+
+    case "steps": {
+      const list = document.createElement("div");
+      list.className = "step-list";
+      for (const step of block.items) {
+        const item = document.createElement("div");
+        item.className = "step-item";
+        const head = document.createElement("div");
+        head.className = "step-head";
+        const title = document.createElement("div");
+        title.className = "step-title";
+        title.textContent = step.title;
+        head.append(title, createBadge(step.status, step.status));
+        item.appendChild(head);
+
+        if (step.description) {
+          const desc = document.createElement("div");
+          desc.className = "sub";
+          desc.style.marginTop = "4px";
+          desc.textContent = step.description;
+          item.appendChild(desc);
+        }
+        if (step.actions && step.actions.length > 0) {
+          const row = document.createElement("div");
+          row.className = "row";
+          row.style.marginTop = "8px";
+          for (const action of step.actions) {
+            row.appendChild(
+              createActionButton(direction, connectorId, action, `${contextKey}:${step.id}`),
+            );
+          }
+          item.appendChild(row);
+        }
+        list.appendChild(item);
+      }
+      return list;
+    }
+
+    case "qr": {
+      const box = document.createElement("div");
+      box.className = "qr-box";
+      if (SAFE_QR_DATA_URL_REGEX.test(block.dataUrl)) {
+        const img = document.createElement("img");
+        img.alt = block.caption ?? "Pairing QR Code";
+        img.src = block.dataUrl;
+        box.appendChild(img);
+      } else {
+        const warn = document.createElement("div");
+        warn.className = "sub";
+        warn.textContent = "Invalid QR image data.";
+        box.appendChild(warn);
+      }
+      if (block.caption) {
+        const caption = document.createElement("div");
+        caption.className = "sub";
+        caption.style.marginTop = "8px";
+        caption.textContent = block.caption;
+        box.appendChild(caption);
+      }
+      if (block.expiresAtIso) {
+        const exp = document.createElement("div");
+        exp.className = "sub";
+        exp.textContent = `Expires: ${block.expiresAtIso}`;
+        box.appendChild(exp);
+      }
+      return box;
+    }
+
+    case "code": {
+      const wrap = document.createElement("div");
+      wrap.className = "code-block";
+      const lbl = document.createElement("div");
+      lbl.className = "sub";
+      lbl.textContent = block.label;
+      const val = document.createElement("div");
+      val.className = "code-value";
+      val.textContent = block.value;
+      wrap.append(lbl, val);
+      if (block.hint) {
+        const hint = document.createElement("div");
+        hint.className = "sub";
+        hint.style.marginTop = "6px";
+        hint.textContent = block.hint;
+        wrap.appendChild(hint);
+      }
+      return wrap;
+    }
+
+    case "form": {
+      const formKey = `${direction}:${connectorId}:${sectionId}:${block.actionId}`;
+      const form = document.createElement("form");
+      form.className = "ui-form";
+
+      const getCurrentPayload = (): Record<string, unknown> => {
+        const payload: Record<string, unknown> = {};
+        for (const field of block.fields) {
+          const val = getFormFieldDraftValue(formKey, field);
+          if (field.type === "number") {
+            if (typeof val === "number") {
+              if (Number.isFinite(val)) {
+                payload[field.name] = val;
+              }
+            } else if (typeof val === "string") {
+              const trimmed = val.trim();
+              if (trimmed.length > 0) {
+                const num = Number(trimmed);
+                if (Number.isFinite(num)) {
+                  payload[field.name] = num;
+                }
+              }
+            }
+          } else {
+            payload[field.name] = val;
+          }
+        }
+        return payload;
+      };
+
+      for (const field of block.fields) {
+        const currentVal = getFormFieldDraftValue(formKey, field);
+        const fieldWrap = document.createElement("div");
+        const isInline = field.type === "checkbox" || field.type === "toggle";
+        fieldWrap.className = isInline ? "ui-form-field inline" : "ui-form-field";
+        const inputId = `field-${formKey}-${field.name}`;
+        const focusKey = `form:${formKey}:${field.name}`;
+
+        if (isInline) {
+          const input = document.createElement("input");
+          input.type = "checkbox";
+          input.id = inputId;
+          input.checked = Boolean(currentVal);
+          input.dataset["focusKey"] = focusKey;
+          input.addEventListener("change", () => {
+            setFormFieldDraftValue(formKey, field.name, input.checked);
+          });
+          const label = document.createElement("label");
+          label.htmlFor = inputId;
+          label.className = "ui-form-label";
+          label.textContent = field.label;
+          fieldWrap.append(input, label);
+        } else if (field.type === "select") {
+          const label = document.createElement("label");
+          label.htmlFor = inputId;
+          label.className = "ui-form-label";
+          label.textContent = field.label;
+
+          const select = document.createElement("select");
+          select.id = inputId;
+          select.required = Boolean(field.required);
+          select.dataset["focusKey"] = focusKey;
+          for (const opt of field.options ?? []) {
+            const option = document.createElement("option");
+            option.value = opt.value;
+            option.textContent = opt.label;
+            select.appendChild(option);
+          }
+          select.value = String(currentVal);
+          select.addEventListener("change", () => {
+            setFormFieldDraftValue(formKey, field.name, select.value);
+          });
+          fieldWrap.append(label, select);
+        } else {
+          const label = document.createElement("label");
+          label.htmlFor = inputId;
+          label.className = "ui-form-label";
+          label.textContent = field.label;
+
+          const input = document.createElement("input");
+          input.id = inputId;
+          input.type = field.type;
+          input.value = String(currentVal);
+          if (field.placeholder) {
+            input.placeholder = field.placeholder;
+          }
+          if (field.required) {
+            input.required = true;
+          }
+          if (field.min !== undefined) {
+            input.min = String(field.min);
+          }
+          if (field.max !== undefined) {
+            input.max = String(field.max);
+          }
+          input.dataset["focusKey"] = focusKey;
+          input.addEventListener("input", () => {
+            setFormFieldDraftValue(formKey, field.name, input.value);
+          });
+          fieldWrap.append(label, input);
+        }
+        form.appendChild(fieldWrap);
+      }
+
+      const submitRow = document.createElement("div");
+      submitRow.className = "row";
+      const submitBtn = document.createElement("button");
+      submitBtn.type = "submit";
+      submitBtn.className = "btn primary";
+      submitBtn.textContent = block.submitLabel;
+      submitBtn.dataset["focusKey"] = `form-submit:${formKey}`;
+      submitRow.appendChild(submitBtn);
+      form.appendChild(submitRow);
+
+      form.addEventListener("submit", (event) => {
+        event.preventDefault();
+        if (!form.reportValidity()) {
+          return;
+        }
+        void executeConnectorAction(
+          direction,
+          connectorId,
+          block.actionId,
+          getCurrentPayload(),
+          formKey,
+        );
+      });
+
+      return form;
+    }
+
+    case "actions": {
+      const row = document.createElement("div");
+      row.className = "row";
+      row.style.marginTop = "8px";
+      for (const action of block.items) {
+        row.appendChild(createActionButton(direction, connectorId, action, contextKey));
+      }
+      return row;
+    }
+
+    case "table": {
+      if (block.rows.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "sub";
+        empty.textContent = block.emptyText ?? "No entries.";
+        return empty;
+      }
+      const table = document.createElement("table");
+      table.className = "ui-table";
+      const thead = document.createElement("thead");
+      const headRow = document.createElement("tr");
+      for (const col of block.columns) {
+        const th = document.createElement("th");
+        th.textContent = col;
+        headRow.appendChild(th);
+      }
+      thead.appendChild(headRow);
+      table.appendChild(thead);
+
+      const tbody = document.createElement("tbody");
+      for (const row of block.rows) {
+        const tr = document.createElement("tr");
+        for (const cell of row) {
+          const td = document.createElement("td");
+          td.textContent = cell;
+          tr.appendChild(td);
+        }
+        tbody.appendChild(tr);
+      }
+      table.appendChild(tbody);
+      return table;
+    }
+  }
+}
+
+function renderConnectorDetailView(
+  state: AppUiState,
+  direction: ConnectorDirection,
+  connectorId: string,
+): DocumentFragment {
+  const frag = document.createDocumentFragment();
+  const slots = direction === "incoming" ? state.incoming : state.outgoing;
+  const slot = slots.find((s) => s.manifest.id === connectorId);
+
+  if (!slot) {
+    const missing = document.createElement("div");
+    missing.className = "card";
+    const h2 = document.createElement("h2");
+    h2.textContent = "Connector Not Found";
+    const sub = document.createElement("div");
+    sub.className = "sub";
+    sub.textContent = `No ${direction} connector with id "${connectorId}" is configured.`;
+    missing.append(h2, sub);
+    frag.appendChild(missing);
+    return frag;
+  }
+
+  const header = document.createElement("div");
+  header.className = "page-header";
+  const left = document.createElement("div");
+  const titleRow = document.createElement("div");
+  titleRow.className = "row";
+  const h1 = document.createElement("h1");
+  h1.textContent = slot.manifest.displayName;
+  const st = slotStatusText(slot);
+  titleRow.append(h1, createBadge(st.status, st.label));
+  const sub = document.createElement("div");
+  sub.className = "sub";
+  sub.textContent = slot.manifest.subtitle;
+  left.append(titleRow, sub);
+  header.appendChild(left);
+
+  if (direction === "incoming" && slot.available && slot.manifest.capabilities.chatFilters === true) {
+    const headerActions = document.createElement("div");
+    headerActions.className = "row";
+    const filtersBtn = document.createElement("button");
+    filtersBtn.type = "button";
+    filtersBtn.className = "btn";
+    filtersBtn.textContent = "Filters →";
+    filtersBtn.dataset["focusKey"] = `detail-filters:${connectorId}`;
+    filtersBtn.addEventListener("click", () =>
+      navigateTo({ kind: "filters", id: connectorId }),
+    );
+    headerActions.appendChild(filtersBtn);
+    header.appendChild(headerActions);
+  }
+  frag.appendChild(header);
+
+  const feedback = actionFeedbackByConnector.get(`${direction}:${connectorId}`);
+  if (feedback) {
+    const fb = document.createElement("div");
+    fb.className = `banner ${feedback.tone}`;
+    fb.textContent = feedback.message;
+    frag.appendChild(fb);
+  }
+
+  if (
+    pendingConfirm &&
+    pendingConfirm.direction === direction &&
+    pendingConfirm.connectorId === connectorId
+  ) {
+    frag.appendChild(renderInlineConfirmationBanner(pendingConfirm));
+  }
+
+  if (!slot.available || !slot.snapshot) {
+    const card = document.createElement("div");
+    card.className = "card";
+    const h2 = document.createElement("h2");
+    h2.textContent = slot.enabled ? "Unavailable on This Platform" : "Connector Disabled";
+    const p = document.createElement("div");
+    p.className = "sub";
+    p.textContent = slot.unavailableReason ?? "This connector is not active.";
+    card.append(h2, p);
+    frag.appendChild(card);
+    return frag;
+  }
+
+  const snapshot: ConnectorSnapshot = slot.snapshot;
+  for (const section of snapshot.uiView.sections) {
+    const card = document.createElement("div");
+    card.className = "card";
+    const h2 = document.createElement("h2");
+    h2.textContent = section.title;
+    card.appendChild(h2);
+
+    if (section.description) {
+      const desc = document.createElement("div");
+      desc.className = "sub";
+      desc.style.marginBottom = "10px";
+      desc.textContent = section.description;
+      card.appendChild(desc);
+    }
+
+    section.blocks.forEach((block, index) => {
+      card.appendChild(renderUiBlock(direction, connectorId, section.id, index, block));
+    });
+    frag.appendChild(card);
+  }
+
+  return frag;
+}
+
+function renderFilterChatRows(
+  container: HTMLElement,
+  slot: ConnectorSlotState,
+  filterState: IncomingFilterState,
+  searchQuery: string,
+): void {
+  const connectorId = slot.manifest.id;
+  const supportsAttachments = slot.manifest.capabilities.attachments !== false;
+  const q = searchQuery.trim().toLowerCase();
+
+  const filtered = filterState.chats.filter((chat) => {
+    if (!q) {
+      return true;
+    }
+    return (
+      chat.displayName.toLowerCase().includes(q) ||
+      chat.externalId.toLowerCase().includes(q)
+    );
   });
 
-  container.innerHTML = "";
   if (filtered.length === 0) {
     const empty = document.createElement("div");
     empty.className = "sub";
     empty.textContent = "No chats match this filter.";
-    container.appendChild(empty);
+    container.replaceChildren(empty);
     return;
   }
 
+  const fragment = document.createDocumentFragment();
   for (const chat of filtered) {
     const row = document.createElement("div");
-    row.className = `chat-item${chat.effectiveExcluded ? " excluded" : ""}`;
+    row.className = `chat-item${chat.excluded ? " excluded" : ""}`;
 
     const meta = document.createElement("div");
     meta.className = "chat-meta";
     const title = document.createElement("div");
     title.className = "chat-title";
-    title.textContent = chat.title ?? chat.externalId;
+    title.textContent = chat.displayName || chat.externalId;
     const sub = document.createElement("div");
     sub.className = "chat-sub";
-    sub.textContent = `${chat.type} · ${chat.externalId}`;
+    const kindLabel = chat.isGroup ? "Group" : "Direct";
+    sub.textContent = chat.lastMessageAtIso
+      ? `${kindLabel} · ${chat.externalId} · ${chat.lastMessageAtIso}`
+      : `${kindLabel} · ${chat.externalId}`;
     meta.append(title, sub);
 
     const controls = document.createElement("div");
@@ -88,308 +1145,366 @@ function renderChatList(
     syncLabel.className = "row";
     const syncInput = document.createElement("input");
     syncInput.type = "checkbox";
-    syncInput.checked = !chat.effectiveExcluded;
+    syncInput.checked = !chat.excluded;
+    syncInput.dataset["focusKey"] = `filter-sync:${connectorId}:${chat.externalId}`;
     syncInput.addEventListener("change", () => {
-      onToggleExcluded(chat.externalId, !syncInput.checked);
+      void bridge.filters
+        .toggleExcluded(connectorId, chat.externalId, !syncInput.checked)
+        .then(handleBridgeStateUpdate)
+        .catch(reportAsyncUiError);
     });
     syncLabel.append(syncInput, document.createTextNode("Sync"));
+    controls.appendChild(syncLabel);
 
-    const attLabel = document.createElement("label");
-    attLabel.className = "row";
-    const attInput = document.createElement("input");
-    attInput.type = "checkbox";
-    attInput.checked = chat.effectiveAttachmentsEnabled;
-    attInput.disabled = chat.effectiveExcluded;
-    attInput.addEventListener("change", () => {
-      onToggleAttachments(chat.externalId, attInput.checked);
-    });
-    attLabel.append(attInput, document.createTextNode("Attachments"));
+    if (supportsAttachments) {
+      const attLabel = document.createElement("label");
+      attLabel.className = "row";
+      const attInput = document.createElement("input");
+      attInput.type = "checkbox";
+      attInput.checked = chat.attachmentsEnabled;
+      attInput.disabled = chat.excluded;
+      attInput.dataset["focusKey"] = `filter-att:${connectorId}:${chat.externalId}`;
+      attInput.addEventListener("change", () => {
+        void bridge.filters
+          .toggleAttachments(connectorId, chat.externalId, attInput.checked)
+          .then(handleBridgeStateUpdate)
+          .catch(reportAsyncUiError);
+      });
+      attLabel.append(attInput, document.createTextNode("Attachments"));
+      controls.appendChild(attLabel);
+    }
 
-    controls.append(syncLabel, attLabel);
     row.append(meta, controls);
-    container.appendChild(row);
+    fragment.appendChild(row);
   }
+
+  container.replaceChildren(fragment);
 }
 
-function render(state: DesktopControlUiState): void {
+function renderFiltersView(state: AppUiState, connectorId: string): DocumentFragment {
+  const frag = document.createDocumentFragment();
+  const slot = state.incoming.find((s) => s.manifest.id === connectorId);
+
+  if (!slot || !slot.available || !slot.filterState) {
+    const card = document.createElement("div");
+    card.className = "card";
+    const h2 = document.createElement("h2");
+    h2.textContent = "Filters Unavailable";
+    const sub = document.createElement("div");
+    sub.className = "sub";
+    sub.textContent = slot
+      ? slot.unavailableReason ?? "This connector does not expose chat filters."
+      : `Incoming connector "${connectorId}" was not found.`;
+    card.append(h2, sub);
+    frag.appendChild(card);
+    return frag;
+  }
+
+  const filterState = slot.filterState;
+  const searchQuery = filterSearchByConnector.get(connectorId) ?? "";
+
+  const header = document.createElement("div");
+  header.className = "page-header";
+  const left = document.createElement("div");
+  const h1 = document.createElement("h1");
+  h1.textContent = `${slot.manifest.displayName} › Filters`;
+  const sub = document.createElement("div");
+  sub.className = "sub";
+  sub.textContent =
+    "Excluded chats never sync message bodies or participant lists. Attachments default to OFF.";
+  left.append(h1, sub);
+
+  const headerActions = document.createElement("div");
+  headerActions.className = "row";
+  const refreshBtn = document.createElement("button");
+  refreshBtn.type = "button";
+  refreshBtn.className = "btn";
+  refreshBtn.textContent = "Refresh Chats";
+  refreshBtn.dataset["focusKey"] = `filter-refresh:${connectorId}`;
+  refreshBtn.addEventListener("click", () => {
+    void bridge.filters
+      .refreshChats(connectorId)
+      .then(handleBridgeStateUpdate)
+      .catch(reportAsyncUiError);
+  });
+
+  const backBtn = document.createElement("button");
+  backBtn.type = "button";
+  backBtn.className = "btn";
+  backBtn.textContent = `← ${slot.manifest.displayName}`;
+  backBtn.dataset["focusKey"] = `filter-back:${connectorId}`;
+  backBtn.addEventListener("click", () =>
+    navigateTo({ kind: "connector", direction: "incoming", id: connectorId }),
+  );
+
+  headerActions.append(refreshBtn, backBtn);
+  header.append(left, headerActions);
+  frag.appendChild(header);
+
+  const card = document.createElement("div");
+  card.className = "card";
+
+  const toolbar = document.createElement("div");
+  toolbar.className = "row";
+  toolbar.style.marginBottom = "10px";
+
+  const searchInput = document.createElement("input");
+  searchInput.type = "text";
+  searchInput.placeholder = `Filter ${slot.manifest.displayName} chats by title or ID…`;
+  searchInput.style.flex = "1";
+  searchInput.style.minWidth = "180px";
+  searchInput.value = searchQuery;
+  searchInput.dataset["focusKey"] = `filter-search:${connectorId}`;
+  searchInput.addEventListener("input", () => {
+    filterSearchByConnector.set(connectorId, searchInput.value);
+    const listEl = document.getElementById(`filter-chat-list-${connectorId}`);
+    if (listEl && currentState) {
+      const latestSlot = currentState.incoming.find((s) => s.manifest.id === connectorId);
+      if (latestSlot?.filterState) {
+        renderFilterChatRows(listEl, latestSlot, latestSlot.filterState, searchInput.value);
+      }
+    }
+  });
+
+  const modeSelect = document.createElement("select");
+  modeSelect.dataset["focusKey"] = `filter-mode:${connectorId}`;
+  const optOut = document.createElement("option");
+  optOut.value = "opt_out";
+  optOut.textContent = "Local Mode: Opt-out (sync except excluded)";
+  const optIn = document.createElement("option");
+  optIn.value = "opt_in";
+  optIn.textContent = "Local Mode: Opt-in (sync only included)";
+  modeSelect.append(optOut, optIn);
+  modeSelect.value = filterState.filterMode;
+  modeSelect.addEventListener("change", () => {
+    const mode = modeSelect.value === "opt_in" ? "opt_in" : "opt_out";
+    void bridge.filters
+      .setMode(connectorId, mode)
+      .then(handleBridgeStateUpdate)
+      .catch(reportAsyncUiError);
+  });
+
+  toolbar.append(searchInput, modeSelect);
+  card.appendChild(toolbar);
+
+  const countsMeta = document.createElement("div");
+  countsMeta.className = "sub";
+  countsMeta.textContent = `Included: ${filterState.includedCount} · Excluded: ${filterState.excludedCount}`;
+  card.appendChild(countsMeta);
+
+  const chatList = document.createElement("div");
+  chatList.id = `filter-chat-list-${connectorId}`;
+  chatList.className = "chat-list";
+  renderFilterChatRows(chatList, slot, filterState, searchQuery);
+  card.appendChild(chatList);
+
+  frag.appendChild(card);
+  return frag;
+}
+
+function renderDiagnosticsView(state: AppUiState): DocumentFragment {
+  const frag = document.createDocumentFragment();
+
+  const header = document.createElement("div");
+  header.className = "page-header";
+  const left = document.createElement("div");
+  const h1 = document.createElement("h1");
+  h1.textContent = "Updates & Diagnostics";
+  const sub = document.createElement("div");
+  sub.className = "sub";
+  sub.textContent = "Desktop auto-updater and connector-scoped redacted diagnostics export.";
+  left.append(h1, sub);
+  header.appendChild(left);
+  frag.appendChild(header);
+
+  const updateCard = document.createElement("div");
+  updateCard.className = "card";
+  const uh2 = document.createElement("h2");
+  uh2.textContent = "Software Updates";
+  const uStatus = document.createElement("div");
+  uStatus.className = "sub";
+  uStatus.style.marginBottom = "10px";
+  uStatus.textContent = `Status: ${state.updaterStatus.state}${
+    state.updaterStatus.version ? ` (v${state.updaterStatus.version})` : ""
+  }`;
+  const uRow = document.createElement("div");
+  uRow.className = "row";
+
+  const checkBtn = document.createElement("button");
+  checkBtn.type = "button";
+  checkBtn.className = "btn";
+  checkBtn.textContent = "Check for Updates";
+  checkBtn.dataset["focusKey"] = "diag-check-updates";
+  checkBtn.addEventListener("click", () => {
+    void bridge.checkForUpdates().then(handleBridgeStateUpdate).catch(reportAsyncUiError);
+  });
+  uRow.appendChild(checkBtn);
+
+  if (state.updaterStatus.state === "available") {
+    const dlBtn = document.createElement("button");
+    dlBtn.type = "button";
+    dlBtn.className = "btn primary";
+    dlBtn.textContent = "Download & Install";
+    dlBtn.dataset["focusKey"] = "diag-download-update";
+    dlBtn.addEventListener("click", () => {
+      void bridge.downloadAndInstallUpdate().then(handleBridgeStateUpdate).catch(reportAsyncUiError);
+    });
+    uRow.appendChild(dlBtn);
+  }
+  if (state.updaterStatus.state === "downloaded") {
+    const quitBtn = document.createElement("button");
+    quitBtn.type = "button";
+    quitBtn.className = "btn primary";
+    quitBtn.textContent = "Quit & Restart to Install";
+    quitBtn.dataset["focusKey"] = "diag-quit-install";
+    quitBtn.addEventListener("click", () => {
+      void bridge.quitAndInstallUpdate().catch(reportAsyncUiError);
+    });
+    uRow.appendChild(quitBtn);
+  }
+
+  updateCard.append(uh2, uStatus, uRow);
+  frag.appendChild(updateCard);
+
+  const diagCard = document.createElement("div");
+  diagCard.className = "card";
+  const dHeader = document.createElement("div");
+  dHeader.className = "card-header";
+  const dh2 = document.createElement("h2");
+  dh2.textContent = "Redacted Diagnostics Export";
+
+  const scopeSelect = document.createElement("select");
+  scopeSelect.dataset["focusKey"] = "diag-scope-select";
+  const validScopes: Array<{ value: string; label: string }> = [
+    { value: "all", label: "Scope: All Connectors" },
+  ];
+  for (const slot of state.incoming) {
+    if (slot.available && slot.manifest.capabilities.diagnostics !== false) {
+      validScopes.push({
+        value: `incoming:${slot.manifest.id}`,
+        label: `Incoming: ${slot.manifest.displayName}`,
+      });
+    }
+  }
+  for (const slot of state.outgoing) {
+    if (slot.available && slot.manifest.capabilities.diagnostics !== false) {
+      validScopes.push({
+        value: `outgoing:${slot.manifest.id}`,
+        label: `Outgoing: ${slot.manifest.displayName}`,
+      });
+    }
+  }
+  for (const optDef of validScopes) {
+    const opt = document.createElement("option");
+    opt.value = optDef.value;
+    opt.textContent = optDef.label;
+    scopeSelect.appendChild(opt);
+  }
+  if (!validScopes.some((s) => s.value === selectedDiagScope)) {
+    selectedDiagScope = "all";
+  }
+  scopeSelect.value = selectedDiagScope;
+  scopeSelect.addEventListener("change", () => {
+    selectedDiagScope = scopeSelect.value;
+  });
+
+  dHeader.append(dh2, scopeSelect);
+
+  const dDesc = document.createElement("p");
+  dDesc.className = "sub";
+  dDesc.textContent =
+    "Exports sanitized counters, installation metadata, and error codes with zero phone numbers, tokens, or message content.";
+
+  const dActions = document.createElement("div");
+  dActions.className = "row";
+  dActions.style.margin = "10px 0";
+
+  const exportBtn = document.createElement("button");
+  exportBtn.type = "button";
+  exportBtn.className = "btn primary";
+  exportBtn.textContent = "Export Redacted Diagnostics";
+  exportBtn.dataset["focusKey"] = "diag-export-btn";
+
+  const copyBtn = document.createElement("button");
+  copyBtn.type = "button";
+  copyBtn.className = "btn";
+  copyBtn.textContent = "Copy JSON";
+  copyBtn.disabled = !lastDiagJson;
+  copyBtn.dataset["focusKey"] = "diag-copy-btn";
+
+  const filePathEl = document.createElement("div");
+  filePathEl.className = "sub";
+  filePathEl.textContent = lastDiagFilePath ? `Saved to: ${lastDiagFilePath}` : "";
+
+  const previewEl = document.createElement("pre");
+  previewEl.textContent =
+    lastDiagJson || 'Click "Export Redacted Diagnostics" to generate a sanitized snapshot.';
+
+  exportBtn.addEventListener("click", () => {
+    void bridge
+      .exportDiagnostics(selectedDiagScope)
+      .then((res) => {
+        uiTransientError = null;
+        lastDiagFilePath = res.filePath;
+        lastDiagJson = JSON.stringify(res.snapshot, null, 2);
+        filePathEl.textContent = `Saved to: ${res.filePath}`;
+        previewEl.textContent = lastDiagJson;
+        copyBtn.disabled = false;
+      })
+      .catch(reportAsyncUiError);
+  });
+
+  copyBtn.addEventListener("click", () => {
+    if (lastDiagJson && navigator.clipboard) {
+      void navigator.clipboard.writeText(lastDiagJson).catch(reportAsyncUiError);
+    }
+  });
+
+  dActions.append(exportBtn, copyBtn);
+  diagCard.append(dHeader, dDesc, dActions, filePathEl, previewEl);
+  frag.appendChild(diagCard);
+
+  return frag;
+}
+
+function render(state: AppUiState): void {
+  const focusSnapshot = captureFocusSnapshot();
   currentState = state;
-  setText("sidebar-meta", `v${state.appVersion} · ${state.platform}`);
 
   const globalErr = document.getElementById("global-error-banner");
   if (globalErr) {
-    globalErr.textContent = state.lastError ?? "";
-    setVisible(globalErr, Boolean(state.lastError));
+    const bannerMessage = uiTransientError ?? state.lastError ?? "";
+    globalErr.textContent = bannerMessage;
+    globalErr.classList.toggle("hidden", !bannerMessage);
   }
 
-  // Texting channel
-  const txtAvail = state.texting.available && state.texting.state !== null;
-  const ts = state.texting.state;
-  setVisible(document.getElementById("nav-texting-os-pill"), !txtAvail);
-  setVisible(document.getElementById("nav-texting-filters"), txtAvail);
-  setVisible(document.getElementById("ov-txt-unavail"), !txtAvail);
-  setVisible(document.getElementById("ov-txt-metrics"), txtAvail);
-  setVisible(document.getElementById("btn-ov-txt-filters"), txtAvail);
-  setVisible(document.getElementById("txt-unavailable-card"), !txtAvail);
-  setVisible(document.getElementById("txt-content"), txtAvail);
-  setVisible(document.getElementById("txt-header-actions"), txtAvail);
+  renderSidebar(state);
 
-  const navDotTxt = document.getElementById("nav-dot-texting");
-  const ovTxtBadge = document.getElementById("ov-txt-badge");
-  const txtBadge = document.getElementById("txt-badge");
-  if (ts) {
-    if (navDotTxt) navDotTxt.setAttribute("data-status", ts.shellStatus);
-    if (ovTxtBadge) {
-      ovTxtBadge.textContent = ts.shellStatus;
-      ovTxtBadge.setAttribute("data-status", ts.shellStatus);
+  const viewHost = document.getElementById("view-host");
+  if (viewHost) {
+    let fragment: DocumentFragment;
+    switch (activeView.kind) {
+      case "overview":
+        fragment = renderOverviewView(state);
+        break;
+      case "connector":
+        fragment = renderConnectorDetailView(state, activeView.direction, activeView.id);
+        break;
+      case "filters":
+        fragment = renderFiltersView(state, activeView.id);
+        break;
+      case "diagnostics":
+        fragment = renderDiagnosticsView(state);
+        break;
     }
-    if (txtBadge) {
-      txtBadge.textContent = ts.shellStatus;
-      txtBadge.setAttribute("data-status", ts.shellStatus);
-    }
-    setText("nav-count-texting", String(ts.chats.length));
-    setText("ov-txt-auth", ts.authState);
-    setText("ov-txt-seen", ts.lastSeenAtIso ?? "Never");
-    setText("ov-txt-queued", String(ts.queuedEvents));
-    setText("btn-ov-txt-pause", ts.syncSettings.localCapturePaused ? "Resume" : "Pause");
-    setText("btn-txt-pause", ts.syncSettings.localCapturePaused ? "Resume Sync" : "Pause Sync");
-
-    setText("txt-m-auth", ts.authState);
-    setText("txt-m-account", ts.accountLabel ?? "Not linked");
-    setText("txt-m-fda", ts.fdaStatus);
-    setText("txt-m-contacts", ts.contactsStatus);
-    setText("txt-m-seen", ts.lastSeenAtIso ?? "Never");
-    setText("txt-m-queued", String(ts.queuedEvents));
-
-    setVisible(document.getElementById("txt-takeover-banner"), ts.takeoverDisplaced);
-    setVisible(document.getElementById("txt-schema-banner"), !ts.schemaSupported);
-    setVisible(document.getElementById("txt-fda-banner"), ts.fdaStatus !== "granted");
-
-    const fdaBadge = document.getElementById("txt-fda-badge");
-    if (fdaBadge) {
-      fdaBadge.textContent = ts.fdaStatus;
-      fdaBadge.setAttribute("data-status", ts.fdaStatus);
-    }
-    const cBadge = document.getElementById("txt-contacts-badge");
-    if (cBadge) {
-      cBadge.textContent = ts.contactsStatus;
-      cBadge.setAttribute("data-status", ts.contactsStatus);
-    }
-
-    const txtModeSel = document.getElementById("select-txt-filter-mode") as HTMLSelectElement | null;
-    if (txtModeSel) txtModeSel.value = ts.localFilterMode;
-    setText("txt-policy-meta", `Server filter mode: ${ts.serverFilterMode ?? "not synced"}`);
-
-    renderChatList(
-      "txt-chat-list",
-      ts.chats,
-      txtSearch,
-      (id, excl) => void bridge.textingToggleChatExcluded(id, excl).then(render),
-      (id, en) => void bridge.textingToggleChatAttachments(id, en).then(render),
-    );
-  } else {
-    if (ovTxtBadge) {
-      ovTxtBadge.textContent = "macOS only";
-      ovTxtBadge.setAttribute("data-status", "paused");
-    }
-    (document.getElementById("btn-ov-txt-signin") as HTMLButtonElement).disabled = true;
-    (document.getElementById("btn-ov-txt-pause") as HTMLButtonElement).disabled = true;
+    viewHost.replaceChildren(fragment);
   }
 
-  // WhatsApp channel
-  const ws = state.whatsapp.state;
-  const navDotWa = document.getElementById("nav-dot-whatsapp");
-  const ovWaBadge = document.getElementById("ov-wa-badge");
-  const waBadge = document.getElementById("wa-badge");
-  if (ws) {
-    if (navDotWa) navDotWa.setAttribute("data-status", ws.shellStatus);
-    if (ovWaBadge) {
-      ovWaBadge.textContent = ws.shellStatus;
-      ovWaBadge.setAttribute("data-status", ws.shellStatus);
-    }
-    if (waBadge) {
-      waBadge.textContent = ws.shellStatus;
-      waBadge.setAttribute("data-status", ws.shellStatus);
-    }
-    setText("nav-count-whatsapp", String(ws.chats.length));
-    setText("ov-wa-auth", ws.authState);
-    setText("ov-wa-seen", ws.lastSeenAtIso ?? "Never");
-    setText("ov-wa-queued", String(ws.queuedEvents));
-    setText("btn-ov-wa-pause", ws.syncSettings.localCapturePaused ? "Resume" : "Pause");
-    setText("btn-wa-pause", ws.syncSettings.localCapturePaused ? "Resume Sync" : "Pause Sync");
-
-    setText("wa-m-auth", ws.authState);
-    setText("wa-m-account", ws.accountLabel ?? "Not paired");
-    setText("wa-m-pairing", ws.pairingState);
-    setText("wa-m-seen", ws.lastSeenAtIso ?? "Never");
-    setText("wa-m-queued", String(ws.queuedEvents));
-
-    setVisible(document.getElementById("wa-takeover-banner"), ws.takeoverDisplaced);
-    setVisible(document.getElementById("wa-risk-gate"), !ws.riskDisclosure.accepted);
-    setText(
-      "wa-pairing-note",
-      ws.riskDisclosure.accepted
-        ? "Generate a QR code or request a phone-number pairing code."
-        : "Accept the account-risk disclosure above before pairing.",
-    );
-
-    const qrImg = document.getElementById("wa-qr-img") as HTMLImageElement | null;
-    if (qrImg && ws.qrDataUrl) qrImg.src = ws.qrDataUrl;
-    setVisible(document.getElementById("wa-qr-box"), Boolean(ws.qrDataUrl));
-    setText("wa-code-val", ws.pairingCode ?? "");
-    setVisible(document.getElementById("wa-code-box"), Boolean(ws.pairingCode));
-
-    const waModeSel = document.getElementById("select-wa-filter-mode") as HTMLSelectElement | null;
-    if (waModeSel) waModeSel.value = ws.localFilterMode;
-    setText("wa-policy-meta", `Server filter mode: ${ws.serverFilterMode ?? "not synced"}`);
-
-    renderChatList(
-      "wa-chat-list",
-      ws.chats,
-      waSearch,
-      (id, excl) => void bridge.whatsappToggleChatExcluded(id, excl).then(render),
-      (id, en) => void bridge.whatsappToggleChatAttachments(id, en).then(render),
-    );
-  }
-
-  // Updates
-  setText(
-    "updater-status-text",
-    `Status: ${state.updaterStatus.state}${state.updaterStatus.version ? ` (v${state.updaterStatus.version})` : ""}`,
-  );
-  setVisible(document.getElementById("btn-download-update"), state.updaterStatus.state === "available");
-  setVisible(document.getElementById("btn-quit-install"), state.updaterStatus.state === "downloaded");
+  restoreFocusSnapshot(focusSnapshot);
 }
 
-function wireEvents(): void {
-  document.querySelectorAll<HTMLElement>("[data-nav]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      setActiveView(btn.dataset.nav as DesktopNavView);
-    });
-  });
-  document.querySelectorAll<HTMLElement>("[data-goto]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      setActiveView(btn.dataset.goto as DesktopNavView);
-    });
-  });
-
-  // Overview
-  document.getElementById("btn-ov-txt-signin")?.addEventListener("click", () => {
-    void bridge.textingSignInMnevie().then(render);
-  });
-  document.getElementById("btn-ov-txt-pause")?.addEventListener("click", () => {
-    const paused = currentState?.texting.state?.syncSettings.localCapturePaused;
-    void (paused ? bridge.textingResumeCapture() : bridge.textingPauseCapture()).then(render);
-  });
-  document.getElementById("btn-ov-wa-signin")?.addEventListener("click", () => {
-    void bridge.whatsappSignInMnevie().then(render);
-  });
-  document.getElementById("btn-ov-wa-pause")?.addEventListener("click", () => {
-    const paused = currentState?.whatsapp.state?.syncSettings.localCapturePaused;
-    void (paused ? bridge.whatsappResumeCapture() : bridge.whatsappPauseCapture()).then(render);
-  });
-
-  // Texting
-  document.getElementById("btn-txt-signin")?.addEventListener("click", () => void bridge.textingSignInMnevie().then(render));
-  document.getElementById("btn-txt-pause")?.addEventListener("click", () => {
-    const paused = currentState?.texting.state?.syncSettings.localCapturePaused;
-    void (paused ? bridge.textingResumeCapture() : bridge.textingPauseCapture()).then(render);
-  });
-  document.getElementById("btn-txt-takeover")?.addEventListener("click", () => void bridge.textingTakeOverHere().then(render));
-  document.getElementById("btn-txt-open-fda")?.addEventListener("click", () => void bridge.textingOpenFullDiskAccessSettings());
-  document.getElementById("btn-txt-banner-open-fda")?.addEventListener("click", () => void bridge.textingOpenFullDiskAccessSettings());
-  document.getElementById("btn-txt-recheck-fda")?.addEventListener("click", () => void bridge.textingProbeFullDiskAccess().then(render));
-  document.getElementById("btn-txt-banner-recheck-fda")?.addEventListener("click", () => void bridge.textingProbeFullDiskAccess().then(render));
-  document.getElementById("btn-txt-request-contacts")?.addEventListener("click", () => void bridge.textingRequestContactsAccess().then(render));
-  document.getElementById("btn-txt-open-contacts")?.addEventListener("click", () => void bridge.textingOpenContactsSettings());
-  document.getElementById("btn-txt-skip-contacts")?.addEventListener("click", () => void bridge.textingSkipContacts().then(render));
-  document.getElementById("btn-txt-save-window")?.addEventListener("click", () => {
-    const backfill = (document.getElementById("txt-radio-backfill") as HTMLInputElement).checked;
-    const days = Number((document.getElementById("txt-select-days") as HTMLSelectElement).value);
-    void bridge.textingSetSyncSettings({ mode: backfill ? "backfill" : "live", backfillDays: days }).then(render);
-  });
-  document.getElementById("btn-txt-disconnect-ask")?.addEventListener("click", () => setVisible(document.getElementById("txt-disconnect-confirm"), true));
-  document.getElementById("btn-txt-disconnect-no")?.addEventListener("click", () => setVisible(document.getElementById("txt-disconnect-confirm"), false));
-  document.getElementById("btn-txt-disconnect-yes")?.addEventListener("click", () => {
-    setVisible(document.getElementById("txt-disconnect-confirm"), false);
-    void bridge.textingDisconnectAndUnlink().then(render);
-  });
-
-  // Texting Filters
-  document.getElementById("input-txt-search")?.addEventListener("input", (e) => {
-    txtSearch = (e.target as HTMLInputElement).value;
-    if (currentState) render(currentState);
-  });
-  document.getElementById("select-txt-filter-mode")?.addEventListener("change", (e) => {
-    const mode = (e.target as HTMLSelectElement).value as "opt_out" | "opt_in";
-    void bridge.textingSetLocalFilterMode(mode).then(render);
-  });
-  document.getElementById("btn-txt-refresh-chats")?.addEventListener("click", () => void bridge.textingRefreshChats().then(render));
-  document.getElementById("btn-txt-refresh-policy")?.addEventListener("click", () => void bridge.textingRefreshPolicy().then(render));
-  document.getElementById("btn-txt-web-settings")?.addEventListener("click", () => void bridge.openWebChannelSettings());
-
-  // WhatsApp
-  document.getElementById("btn-wa-signin")?.addEventListener("click", () => void bridge.whatsappSignInMnevie().then(render));
-  document.getElementById("btn-wa-pause")?.addEventListener("click", () => {
-    const paused = currentState?.whatsapp.state?.syncSettings.localCapturePaused;
-    void (paused ? bridge.whatsappResumeCapture() : bridge.whatsappPauseCapture()).then(render);
-  });
-  document.getElementById("btn-wa-relink")?.addEventListener("click", () => void bridge.whatsappRelink().then(render));
-  document.getElementById("btn-wa-takeover")?.addEventListener("click", () => void bridge.whatsappTakeOverHere().then(render));
-  document.getElementById("chk-wa-risk")?.addEventListener("change", (e) => {
-    (document.getElementById("btn-wa-accept-risk") as HTMLButtonElement).disabled = !(e.target as HTMLInputElement).checked;
-  });
-  document.getElementById("btn-wa-accept-risk")?.addEventListener("click", () => void bridge.whatsappAcceptRiskDisclosure().then(render));
-  document.getElementById("btn-wa-start-qr")?.addEventListener("click", () => void bridge.whatsappStartPairing({ pairingCodeMode: false }).then(render));
-  document.getElementById("btn-wa-pair-code")?.addEventListener("click", () => {
-    const phone = (document.getElementById("input-wa-phone") as HTMLInputElement).value.trim();
-    if (!phone) return;
-    void bridge.whatsappRequestPairingCode(phone).then((res) => render(res.state));
-  });
-  document.getElementById("btn-wa-save-window")?.addEventListener("click", () => {
-    const backfill = (document.getElementById("wa-radio-backfill") as HTMLInputElement).checked;
-    const days = Number((document.getElementById("wa-select-days") as HTMLSelectElement).value);
-    void bridge.whatsappSetSyncSettings({ mode: backfill ? "backfill" : "live", backfillDays: days }).then(render);
-  });
-  document.getElementById("btn-wa-disconnect-ask")?.addEventListener("click", () => setVisible(document.getElementById("wa-disconnect-confirm"), true));
-  document.getElementById("btn-wa-disconnect-no")?.addEventListener("click", () => setVisible(document.getElementById("wa-disconnect-confirm"), false));
-  document.getElementById("btn-wa-disconnect-yes")?.addEventListener("click", () => {
-    setVisible(document.getElementById("wa-disconnect-confirm"), false);
-    void bridge.whatsappDisconnectAndUnlink().then(render);
-  });
-
-  // WhatsApp Filters
-  document.getElementById("input-wa-search")?.addEventListener("input", (e) => {
-    waSearch = (e.target as HTMLInputElement).value;
-    if (currentState) render(currentState);
-  });
-  document.getElementById("select-wa-filter-mode")?.addEventListener("change", (e) => {
-    const mode = (e.target as HTMLSelectElement).value as "opt_out" | "opt_in";
-    void bridge.whatsappSetLocalFilterMode(mode).then(render);
-  });
-  document.getElementById("btn-wa-refresh-policy")?.addEventListener("click", () => void bridge.whatsappRefreshPolicy().then(render));
-  document.getElementById("btn-wa-web-settings")?.addEventListener("click", () => void bridge.openWebChannelSettings());
-
-  // Updates & Diagnostics
-  document.getElementById("btn-check-updates")?.addEventListener("click", () => void bridge.checkForUpdates().then(render));
-  document.getElementById("btn-download-update")?.addEventListener("click", () => void bridge.downloadAndInstallUpdate().then(render));
-  document.getElementById("btn-quit-install")?.addEventListener("click", () => void bridge.quitAndInstallUpdate());
-  document.getElementById("btn-export-diag")?.addEventListener("click", () => {
-    const scope = (document.getElementById("select-diag-scope") as HTMLSelectElement).value as DesktopDiagnosticsScope;
-    void bridge.exportDiagnostics(scope).then((res) => {
-      lastDiagJson = JSON.stringify(res.snapshot, null, 2);
-      setText("diag-file-path", `Saved to: ${res.filePath}`);
-      setText("diag-preview", lastDiagJson);
-      (document.getElementById("btn-copy-diag") as HTMLButtonElement).disabled = false;
-    });
-  });
-  document.getElementById("btn-copy-diag")?.addEventListener("click", () => {
-    if (lastDiagJson && navigator.clipboard) {
-      void navigator.clipboard.writeText(lastDiagJson);
-    }
-  });
-}
-
-wireEvents();
 bridge.onStateChanged(render);
-bridge.onNavigateView(setActiveView);
-void bridge.getState().then(render);
+bridge.onNavigateView((view) => {
+  navigateTo(view);
+});
+void bridge.getState().then(render).catch(() => {});

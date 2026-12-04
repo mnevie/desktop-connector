@@ -2,26 +2,40 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  startTextingConnectorService,
-  type TextingConnectorServiceHandle,
-  type TextingConnectorServiceOptions,
-} from "@mnevie/channel-texting";
+  ConnectorRouter,
+  PluginLoader,
+  deepMergeRecords,
+  mergeConnectorConfigs,
+  parseConnectorAppConfig,
+  type ConnectorAppConfig,
+  type ConnectorPluginContext,
+  type ConnectorPluginLogger,
+  type IncomingConnectorInstance,
+  type LoadedIncomingPluginDescriptor,
+  type LoadedOutgoingPluginDescriptor,
+  type OutgoingConnectorInstance,
+} from "@mnevie/connector-core";
+import type {
+  ConnectorActionResult,
+  ConnectorDirection,
+  ConnectorStatus,
+} from "@mnevie/connector-core/ui";
 import {
-  startWhatsAppConnectorService,
-  type WhatsAppConnectorServiceHandle,
-  type WhatsAppConnectorServiceOptions,
-} from "@mnevie/channel-whatsapp";
-import { sanitizeErrorCode } from "@mnevie/connector-kit/diagnostics";
+  sanitizeErrorCode,
+  type SanitizedDiagnosticsSnapshot,
+} from "@mnevie/connector-kit/diagnostics";
 import {
   ElectronAutoUpdaterAdapter,
   ElectronSafeStorageSecretStore,
   createDirectoryAppPaths,
   createElectronPlatformAdapters,
   createInMemorySecretStore,
+  ensureAppDirectories,
   getPlatformInfo,
   getPlatformKind,
   isElectronRuntime,
   whenElectronReady,
+  type AppPaths,
   type ElectronUpdaterLike,
   type PlatformAdapters,
   type PlatformKind,
@@ -36,19 +50,21 @@ import {
   type ConnectorShellStatus,
 } from "@mnevie/connector-kit/shell";
 import type {
-  DesktopControlUiState,
+  AppUiState,
+  ConnectorSlotState,
   DesktopDiagnosticsScope,
   DesktopNavView,
   ExportDesktopDiagnosticsResult,
 } from "../ui/ipc-types.js";
+import { migrateLegacyChannelStorage } from "./storage-migration.js";
 
 export const DESKTOP_CONNECTOR_APP_NAME = "Messaging Connector" as const;
 export const DESKTOP_CONNECTOR_APP_ID = "com.mnevie.messaging-connector" as const;
 export const DESKTOP_CONNECTOR_VERSION = "0.1.0" as const;
 export const DEFAULT_DESKTOP_UPDATE_FEED_URL =
   "https://github.com/mnevie/messaging-connector/releases/latest/download" as const;
-export const WEB_CHANNEL_SETTINGS_URL =
-  "https://mnevie.com/settings/whatsapp-channels" as const;
+
+const DEFAULT_SHUTDOWN_TIMEOUT_MS = 5_000;
 
 export interface DesktopHostServiceOptions {
   appName?: string;
@@ -61,30 +77,54 @@ export interface DesktopHostServiceOptions {
   expectedUpdatePublishers?: readonly string[];
   expectedUpdateTeamIds?: readonly string[];
   adapters?: PlatformAdapters;
-  textingSecretStore?: SecretStore;
-  whatsappSecretStore?: SecretStore;
-  textingOptions?: Omit<TextingConnectorServiceOptions, "userDataDir" | "adapters" | "secretStore">;
-  whatsappOptions?: Omit<WhatsAppConnectorServiceOptions, "userDataDir" | "adapters" | "secretStore">;
-  enableTexting?: boolean;
-  enableWhatsApp?: boolean;
+  connectorsConfig?: ConnectorAppConfig;
+  connectorsConfigPath?: string;
+  pluginOverrides?: Record<string, unknown>;
+  pluginConfigOverrides?: Record<string, Record<string, unknown>>;
+  secretStoreFactory?: (
+    direction: ConnectorDirection,
+    connectorId: string,
+    paths: AppPaths,
+  ) => SecretStore;
   onOpenControlWindow?: (view?: DesktopNavView) => Promise<void> | void;
   onError?: (err: unknown) => void;
+  shutdownTimeoutMs?: number;
 }
 
 export interface DesktopHostServiceHandle {
   readonly acquired: boolean;
   readonly shell: ConnectorShell | null;
   readonly adapters: PlatformAdapters | null;
-  readonly texting: TextingConnectorServiceHandle | null;
-  readonly whatsapp: WhatsAppConnectorServiceHandle | null;
-  getUiState(): DesktopControlUiState;
-  onStateChanged(listener: (state: DesktopControlUiState) => void): () => void;
+  getUiState(): AppUiState;
+  onStateChanged(listener: (state: AppUiState) => void): () => void;
   setWindowOpener(opener: (view?: DesktopNavView) => Promise<void> | void): void;
-  checkForUpdates(): Promise<DesktopControlUiState>;
-  downloadAndInstallUpdate(): Promise<DesktopControlUiState>;
+  invokeAction(
+    direction: ConnectorDirection,
+    connectorId: string,
+    actionId: string,
+    payload?: Record<string, unknown>,
+  ): Promise<ConnectorActionResult>;
+  filters: {
+    setMode(connectorId: string, mode: "opt_out" | "opt_in"): Promise<AppUiState>;
+    toggleExcluded(
+      connectorId: string,
+      externalId: string,
+      excluded: boolean,
+    ): Promise<AppUiState>;
+    toggleAttachments(
+      connectorId: string,
+      externalId: string,
+      enabled: boolean,
+    ): Promise<AppUiState>;
+    refreshChats(connectorId: string): Promise<AppUiState>;
+  };
+  routes: {
+    setEnabled(incomingId: string, outgoingId: string, enabled: boolean): Promise<AppUiState>;
+  };
+  checkForUpdates(): Promise<AppUiState>;
+  downloadAndInstallUpdate(): Promise<AppUiState>;
   quitAndInstallUpdate(): void;
   exportDiagnostics(scope?: DesktopDiagnosticsScope): Promise<ExportDesktopDiagnosticsResult>;
-  openWebChannelSettings(): Promise<void>;
   stop(): Promise<void>;
 }
 
@@ -95,6 +135,20 @@ function resolveDefaultTrayIconPath(): string | undefined {
     fileURLToPath(new URL(`../../assets/${fileName}`, import.meta.url)),
   ];
   return candidates.find((candidate) => fs.existsSync(candidate));
+}
+
+export function resolveConnectorsConfigPath(): string {
+  const candidates = [
+    fileURLToPath(new URL("../connectors.config.json", import.meta.url)),
+    fileURLToPath(new URL("../../connectors.config.json", import.meta.url)),
+  ];
+  const found = candidates.find((candidate) => fs.existsSync(candidate));
+  if (!found) {
+    throw new Error(
+      `Unable to locate connectors.config.json (probed: ${candidates.join(", ")})`,
+    );
+  }
+  return found;
 }
 
 function resolveUpdateFeedUrl(explicit?: string): string {
@@ -113,48 +167,6 @@ function createNoopUpdater(): UpdaterAdapter {
     downloadAndInstall: async () => {},
     quitAndInstall: () => {},
     onStatus: () => () => {},
-  };
-}
-
-/**
- * Wraps host PlatformAdapters for a single channel driver so the driver does not
- * claim its own tray icon, single-instance lock, login item, or auto-updater.
- * Each channel still gets its own isolated `AppPaths` and `SecretStore`.
- */
-export function createHeadlessChannelAdapters(
-  hostAdapters: PlatformAdapters,
-  channelDir: string,
-  channelSecretStore?: SecretStore,
-): PlatformAdapters {
-  const channelPaths = createDirectoryAppPaths(channelDir);
-  return {
-    info: hostAdapters.info,
-    paths: channelPaths,
-    secretStore:
-      channelSecretStore ??
-      (isElectronRuntime()
-        ? new ElectronSafeStorageSecretStore({ secretsDir: channelPaths.secretsDir })
-        : createInMemorySecretStore()),
-    tray: {
-      setTooltip: () => {},
-      setTitle: () => {},
-      setContextMenu: () => {},
-      onActivate: () => {},
-      getBounds: () => null,
-      destroy: () => {},
-    },
-    loginItem: {
-      isLoginItemEnabled: async () => false,
-      setLoginItemEnabled: async () => {},
-    },
-    notifications: hostAdapters.notifications,
-    permissions: hostAdapters.permissions,
-    updater: createNoopUpdater(),
-    openExternalUrl: (url) => hostAdapters.openExternalUrl(url),
-    acquireSingleInstanceLock: () => ({
-      acquired: true,
-      release: () => {},
-    }),
   };
 }
 
@@ -232,21 +244,107 @@ export function createDesktopAutoUpdaterAdapter(options: {
   });
 }
 
-function computeAggregateShellStatus(
-  texting: TextingConnectorServiceHandle | null,
-  whatsapp: WhatsAppConnectorServiceHandle | null,
-): ConnectorShellStatus {
-  const statuses: ConnectorShellStatus[] = [];
-  if (texting) statuses.push(texting.getUiState().shellStatus);
-  if (whatsapp) statuses.push(whatsapp.getUiState().shellStatus);
+function mapConnectorStatusToShellStatus(status: ConnectorStatus): ConnectorShellStatus {
+  switch (status) {
+    case "connected":
+    case "reconnecting":
+    case "requires_reconnect":
+    case "paused":
+    case "disconnected":
+    case "update_required":
+    case "takeover_displaced":
+      return status;
+    case "connecting":
+      return "reconnecting";
+    case "unavailable":
+    default:
+      return "disconnected";
+  }
+}
 
-  if (statuses.includes("update_required")) return "update_required";
-  if (statuses.includes("requires_reconnect")) return "requires_reconnect";
-  if (statuses.includes("takeover_displaced")) return "takeover_displaced";
-  if (statuses.includes("connected")) return "connected";
-  if (statuses.includes("reconnecting")) return "reconnecting";
-  if (statuses.includes("paused")) return "paused";
+function computeAggregateShellStatus(statuses: readonly ConnectorStatus[]): ConnectorShellStatus {
+  const mapped = statuses.map(mapConnectorStatusToShellStatus);
+  if (mapped.includes("update_required")) return "update_required";
+  if (mapped.includes("requires_reconnect")) return "requires_reconnect";
+  if (mapped.includes("takeover_displaced")) return "takeover_displaced";
+  if (mapped.includes("connected")) return "connected";
+  if (mapped.includes("reconnecting")) return "reconnecting";
+  if (mapped.includes("paused")) return "paused";
   return "disconnected";
+}
+
+function createPluginLogger(
+  connectorId: string,
+  onError?: (err: unknown) => void,
+): ConnectorPluginLogger {
+  return {
+    info(code, meta) {
+      if (meta && Object.keys(meta).length > 0) {
+        console.info(`[${connectorId}] ${code}`, meta);
+      } else {
+        console.info(`[${connectorId}] ${code}`);
+      }
+    },
+    warn(code, meta) {
+      if (meta && Object.keys(meta).length > 0) {
+        console.warn(`[${connectorId}] ${code}`, meta);
+      } else {
+        console.warn(`[${connectorId}] ${code}`);
+      }
+    },
+    error(code, err) {
+      console.error(`[${connectorId}] ${code}: ${sanitizeErrorCode(err)}`);
+      if (err !== undefined) {
+        onError?.(err);
+      }
+    },
+  };
+}
+
+async function withBoundedTimeout(
+  promise: Promise<void>,
+  timeoutMs: number,
+  onTimeout?: () => void,
+): Promise<void> {
+  const bounded = Math.max(0, timeoutMs);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      promise,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(() => {
+          onTimeout?.();
+          resolve();
+        }, bounded);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
+}
+
+function loadMergedConnectorConfig(
+  baseDir: string,
+  options: DesktopHostServiceOptions,
+): ConnectorAppConfig {
+  let baseConfig: ConnectorAppConfig;
+  if (options.connectorsConfig) {
+    baseConfig = parseConnectorAppConfig(options.connectorsConfig);
+  } else {
+    const configPath = options.connectorsConfigPath ?? resolveConnectorsConfigPath();
+    const raw = JSON.parse(fs.readFileSync(configPath, "utf8")) as unknown;
+    baseConfig = parseConnectorAppConfig(raw);
+  }
+
+  const userConfigPath = path.join(baseDir, "connectors.user.json");
+  if (!fs.existsSync(userConfigPath)) {
+    return baseConfig;
+  }
+
+  const userOverrides = JSON.parse(fs.readFileSync(userConfigPath, "utf8")) as unknown;
+  return mergeConnectorConfigs(baseConfig, userOverrides);
 }
 
 export async function startDesktopHostService(
@@ -255,6 +353,7 @@ export async function startDesktopHostService(
   const appName = options.appName ?? DESKTOP_CONNECTOR_APP_NAME;
   const appVersion = options.appVersion ?? DESKTOP_CONNECTOR_VERSION;
   const platformKind = options.platformKind ?? getPlatformKind();
+  const shutdownTimeoutMs = options.shutdownTimeoutMs ?? DEFAULT_SHUTDOWN_TIMEOUT_MS;
 
   const inElectron = isElectronRuntime();
   if (inElectron && !options.adapters) {
@@ -283,49 +382,90 @@ export async function startDesktopHostService(
   }
 
   const baseDir = options.userDataDir ?? adapters.paths.baseDir;
-  const hostPaths = createDirectoryAppPaths(baseDir);
-  fs.mkdirSync(hostPaths.baseDir, { recursive: true });
-  fs.mkdirSync(hostPaths.diagnosticsDir, { recursive: true });
+  const hostPaths = ensureAppDirectories(createDirectoryAppPaths(baseDir));
 
-  const stateListeners = new Set<(state: DesktopControlUiState) => void>();
+  const stateListeners = new Set<(state: AppUiState) => void>();
   let updaterStatus: UpdaterStatusEvent = { state: "idle" };
   let lastError: string | null = null;
   let windowOpener = options.onOpenControlWindow;
-
-  let textingHandle: TextingConnectorServiceHandle | null = null;
-  let whatsappHandle: WhatsAppConnectorServiceHandle | null = null;
   let shell: ConnectorShell | null = null;
 
-  const getUiState = (): DesktopControlUiState => ({
+  const incomingDescriptors: LoadedIncomingPluginDescriptor[] = [];
+  const outgoingDescriptors: LoadedOutgoingPluginDescriptor[] = [];
+  const incomingInstances = new Map<string, IncomingConnectorInstance>();
+  const outgoingInstances = new Map<string, OutgoingConnectorInstance>();
+  const pluginFailures = new Map<string, string>();
+  const pluginUnsubscribers: Array<() => void> = [];
+
+  const router = new ConnectorRouter({
+    logger: createPluginLogger("router", options.onError),
+  });
+
+  const buildIncomingSlots = (): ConnectorSlotState[] =>
+    incomingDescriptors.map((desc) => {
+      const instance = incomingInstances.get(desc.manifest.id);
+      if (instance) {
+        const snapshot = instance.getSnapshot();
+        const filterState =
+          desc.manifest.capabilities.chatFilters && instance.filters
+            ? instance.filters.getFilterState()
+            : null;
+        return {
+          manifest: desc.manifest,
+          enabled: desc.entry.enabled,
+          available: true,
+          unavailableReason: null,
+          snapshot,
+          filterState,
+        };
+      }
+      const failure = pluginFailures.get(`incoming:${desc.manifest.id}`);
+      const unavailableReason = !desc.entry.enabled
+        ? "Connector is disabled."
+        : (failure ?? desc.unavailableReason ?? "Connector is unavailable.");
+      return {
+        manifest: desc.manifest,
+        enabled: desc.entry.enabled,
+        available: false,
+        unavailableReason,
+        snapshot: null,
+        filterState: null,
+      };
+    });
+
+  const buildOutgoingSlots = (): ConnectorSlotState[] =>
+    outgoingDescriptors.map((desc) => {
+      const instance = outgoingInstances.get(desc.manifest.id);
+      if (instance) {
+        return {
+          manifest: desc.manifest,
+          enabled: desc.entry.enabled,
+          available: true,
+          unavailableReason: null,
+          snapshot: instance.getSnapshot(),
+        };
+      }
+      const failure = pluginFailures.get(`outgoing:${desc.manifest.id}`);
+      const unavailableReason = !desc.entry.enabled
+        ? "Connector is disabled."
+        : (failure ?? desc.unavailableReason ?? "Connector is unavailable.");
+      return {
+        manifest: desc.manifest,
+        enabled: desc.entry.enabled,
+        available: false,
+        unavailableReason,
+        snapshot: null,
+      };
+    });
+
+  const getUiState = (): AppUiState => ({
     appName,
     appVersion,
     platform: platformKind,
     updaterStatus,
-    texting: textingHandle
-      ? {
-          available: true,
-          unavailableReason: null,
-          state: textingHandle.getUiState(),
-        }
-      : {
-          available: false,
-          unavailableReason:
-            platformKind === "macos"
-              ? "Apple Messages driver is disabled."
-              : "Apple Messages requires macOS (~/Library/Messages/chat.db).",
-          state: null,
-        },
-    whatsapp: whatsappHandle
-      ? {
-          available: true,
-          unavailableReason: null,
-          state: whatsappHandle.getUiState(),
-        }
-      : {
-          available: false,
-          unavailableReason: "WhatsApp driver is disabled.",
-          state: null,
-        },
+    incoming: buildIncomingSlots(),
+    outgoing: buildOutgoingSlots(),
+    routes: router.getRoutes(),
     lastError,
   });
 
@@ -338,14 +478,22 @@ export async function startDesktopHostService(
         options.onError?.(err);
       }
     }
+
     if (shell) {
-      const aggregateStatus = computeAggregateShellStatus(textingHandle, whatsappHandle);
-      const queuedEvents =
-        (textingHandle?.getUiState().queuedEvents ?? 0) +
-        (whatsappHandle?.getUiState().queuedEvents ?? 0);
-      const queueAgeSec = Math.max(
-        textingHandle?.getUiState().queueAgeSec ?? 0,
-        whatsappHandle?.getUiState().queueAgeSec ?? 0,
+      const activeSnapshots = [
+        ...snapshot.incoming.map((s) => s.snapshot).filter((s) => s !== null),
+        ...snapshot.outgoing.map((s) => s.snapshot).filter((s) => s !== null),
+      ];
+      const aggregateStatus = computeAggregateShellStatus(
+        activeSnapshots.map((s) => s.status),
+      );
+      const queuedEvents = activeSnapshots.reduce(
+        (sum, s) => sum + (s.queuedEvents ?? 0),
+        0,
+      );
+      const queueAgeSec = activeSnapshots.reduce(
+        (max, s) => Math.max(max, s.queueAgeSec ?? 0),
+        0,
       );
       void shell.setState({
         status: aggregateStatus,
@@ -355,54 +503,114 @@ export async function startDesktopHostService(
     }
   };
 
+  const invokeAction = async (
+    direction: ConnectorDirection,
+    connectorId: string,
+    actionId: string,
+    payload?: Record<string, unknown>,
+  ): Promise<ConnectorActionResult> => {
+    const instance =
+      direction === "incoming"
+        ? incomingInstances.get(connectorId)
+        : outgoingInstances.get(connectorId);
+    if (!instance) {
+      return {
+        ok: false,
+        errorCode: "connector_unavailable",
+        errorMessage: `Connector "${direction}:${connectorId}" is not active.`,
+      };
+    }
+
+    try {
+      const result = await instance.invokeAction(actionId, payload);
+      lastError = result.ok ? null : (result.errorCode ?? result.errorMessage ?? null);
+      emitState();
+      return result;
+    } catch (err) {
+      const code = sanitizeErrorCode(err);
+      lastError = code;
+      options.onError?.(err);
+      emitState();
+      return {
+        ok: false,
+        errorCode: code,
+        errorMessage: err instanceof Error ? err.message : code,
+      };
+    }
+  };
+
   const buildTrayMenuItems = (): TrayMenuItem[] => {
     const items: TrayMenuItem[] = [];
-    if (textingHandle) {
-      const ts = textingHandle.getUiState();
+
+    for (const slot of buildIncomingSlots()) {
+      const id = slot.manifest.id;
+      const statusLabel = slot.snapshot?.statusLabel ?? (slot.enabled ? "Unavailable" : "Disabled");
       items.push({
-        id: "texting-status",
-        label: `Apple Messages: ${ts.shellStatus} (${ts.queuedEvents} queued)`,
+        id: `incoming-${id}-status`,
+        label: `${slot.manifest.displayName}: ${statusLabel}`,
         enabled: false,
       });
-      items.push({
-        id: "texting-toggle-pause",
-        label: ts.syncSettings.localCapturePaused
-          ? "Resume Apple Messages"
-          : "Pause Apple Messages",
-        click: async () => {
-          if (ts.syncSettings.localCapturePaused) {
-            await textingHandle?.resumeCapture();
-          } else {
-            await textingHandle?.pauseCapture();
-          }
-        },
-      });
+      if (slot.available && slot.snapshot) {
+        if (slot.snapshot.status === "paused") {
+          items.push({
+            id: `incoming-${id}-resume`,
+            label: `Resume ${slot.manifest.displayName}`,
+            click: async () => {
+              await invokeAction("incoming", id, "resume");
+            },
+          });
+        } else if (
+          slot.snapshot.status === "connected" ||
+          slot.snapshot.status === "reconnecting" ||
+          slot.snapshot.status === "connecting"
+        ) {
+          items.push({
+            id: `incoming-${id}-pause`,
+            label: `Pause ${slot.manifest.displayName}`,
+            click: async () => {
+              await invokeAction("incoming", id, "pause");
+            },
+          });
+        }
+        items.push({
+          id: `incoming-${id}-open`,
+          label: `Open ${slot.manifest.displayName}...`,
+          click: async () => {
+            await windowOpener?.({ kind: "connector", direction: "incoming", id });
+          },
+        });
+      }
     }
-    if (whatsappHandle) {
-      const ws = whatsappHandle.getUiState();
+
+    for (const slot of buildOutgoingSlots()) {
+      const id = slot.manifest.id;
+      const statusLabel = slot.snapshot?.statusLabel ?? (slot.enabled ? "Unavailable" : "Disabled");
+      const queuedSuffix =
+        slot.snapshot?.queuedEvents && slot.snapshot.queuedEvents > 0
+          ? ` (${slot.snapshot.queuedEvents} queued)`
+          : "";
       items.push({
-        id: "wa-status",
-        label: `WhatsApp: ${ws.shellStatus} (${ws.queuedEvents} queued)`,
+        id: `outgoing-${id}-status`,
+        label: `${slot.manifest.displayName}: ${statusLabel}${queuedSuffix}`,
         enabled: false,
       });
-      items.push({
-        id: "wa-toggle-pause",
-        label: ws.syncSettings.localCapturePaused ? "Resume WhatsApp" : "Pause WhatsApp",
-        click: async () => {
-          if (ws.syncSettings.localCapturePaused) {
-            await whatsappHandle?.resumeCapture();
-          } else {
-            await whatsappHandle?.pauseCapture();
-          }
-        },
-      });
+      if (slot.available) {
+        items.push({
+          id: `outgoing-${id}-open`,
+          label: `Open ${slot.manifest.displayName}...`,
+          click: async () => {
+            await windowOpener?.({ kind: "connector", direction: "outgoing", id });
+          },
+        });
+      }
     }
+
     items.push({ type: "separator" });
     items.push({
       id: "open-overview",
       label: `Open ${appName}`,
       click: async () => {
-        await windowOpener?.("overview");
+        await windowOpener?.({ kind: "overview" });
       },
     });
     return items;
@@ -420,7 +628,7 @@ export async function startDesktopHostService(
     hooks: {
       getCustomMenuItems: buildTrayMenuItems,
       onOpenSetup: async () => {
-        await windowOpener?.("overview");
+        await windowOpener?.({ kind: "overview" });
       },
     },
     quitOnDuplicateInstance: false,
@@ -432,8 +640,6 @@ export async function startDesktopHostService(
       acquired: false,
       shell,
       adapters,
-      texting: null,
-      whatsapp: null,
       getUiState,
       onStateChanged: (listener) => {
         stateListeners.add(listener);
@@ -442,14 +648,29 @@ export async function startDesktopHostService(
       setWindowOpener: (opener) => {
         windowOpener = opener;
       },
+      invokeAction: async () => ({
+        ok: false,
+        errorCode: "instance_lock_not_acquired",
+        errorMessage: "Messaging Connector instance lock not acquired.",
+      }),
+      filters: {
+        setMode: async () => getUiState(),
+        toggleExcluded: async () => getUiState(),
+        toggleAttachments: async () => getUiState(),
+        refreshChats: async () => getUiState(),
+      },
+      routes: {
+        setEnabled: async () => getUiState(),
+      },
       checkForUpdates: async () => getUiState(),
       downloadAndInstallUpdate: async () => getUiState(),
       quitAndInstallUpdate: () => {},
       exportDiagnostics: async () => {
         throw new Error("Messaging Connector instance lock not acquired.");
       },
-      openWebChannelSettings: async () => {},
-      stop: async () => {},
+      stop: async () => {
+        shell?.dispose();
+      },
     };
   }
 
@@ -458,61 +679,204 @@ export async function startDesktopHostService(
     emitState();
   });
 
-  const shouldEnableTexting = options.enableTexting ?? platformKind === "macos";
-  const shouldEnableWhatsApp = options.enableWhatsApp ?? true;
+  const createPluginContext = (
+    direction: ConnectorDirection,
+    connectorId: string,
+    resolvedConfig: Record<string, unknown>,
+  ): ConnectorPluginContext => {
+    const pluginBaseDir = path.join(hostPaths.baseDir, direction, connectorId);
+    const pluginPaths = ensureAppDirectories(createDirectoryAppPaths(pluginBaseDir));
+    const secretStore = options.secretStoreFactory
+      ? options.secretStoreFactory(direction, connectorId, pluginPaths)
+      : inElectron
+        ? new ElectronSafeStorageSecretStore({ secretsDir: pluginPaths.secretsDir })
+        : createInMemorySecretStore();
+    const overrideConfig = options.pluginConfigOverrides?.[connectorId];
+    const effectiveConfig = overrideConfig
+      ? deepMergeRecords(resolvedConfig, overrideConfig)
+      : resolvedConfig;
 
-  if (shouldEnableTexting) {
-    const textingDir = path.join(baseDir, "channels", "texting");
-    const textingAdapters = createHeadlessChannelAdapters(
-      adapters,
-      textingDir,
-      options.textingSecretStore,
-    );
-    textingHandle = await startTextingConnectorService({
-      ...options.textingOptions,
-      appName: `${appName} (Apple Messages)`,
-      userDataDir: textingDir,
-      adapters: textingAdapters,
-      secretStore: textingAdapters.secretStore,
-      onOpenControlWindow: (tab) => {
-        const mapped: DesktopNavView = tab === "chats" ? "texting-filters" : "texting";
-        return windowOpener?.(mapped);
+    return {
+      connectorId,
+      appName,
+      appVersion,
+      platform: platformKind,
+      platformInfo: adapters.info,
+      config: effectiveConfig,
+      paths: pluginPaths,
+      secretStore,
+      permissions: adapters.permissions,
+      notifications: adapters.notifications,
+      updater: adapters.updater,
+      openExternalUrl: (url) => adapters.openExternalUrl(url),
+      logger: createPluginLogger(connectorId, options.onError),
+      onError: (err) => {
+        lastError = sanitizeErrorCode(err);
+        options.onError?.(err);
+        emitState();
       },
-      onError: options.onError,
-    });
-    textingHandle.onStateChanged(() => emitState());
+    };
+  };
+
+  // Boot sequence (SPEC.md Gap 4):
+  // 1. Load & merge config
+  const config = loadMergedConnectorConfig(hostPaths.baseDir, options);
+
+  // 2. Run idempotent crash-safe legacy channel storage migration
+  migrateLegacyChannelStorage(hostPaths.baseDir);
+
+  // 3. Load configured plugins via PluginLoader
+  const loader = new PluginLoader({
+    importer: (pkg) => import(pkg),
+    overrides: options.pluginOverrides,
+  });
+  const loadedPlugins = await loader.loadConfiguredPlugins(config, platformKind);
+  incomingDescriptors.push(...loadedPlugins.incoming);
+  outgoingDescriptors.push(...loadedPlugins.outgoing);
+
+  const incomingUnsubscribers = new Map<string, () => void>();
+  const outgoingUnsubscribers = new Map<string, () => void>();
+
+  // 4. Instantiate outgoing plugins
+  for (const desc of outgoingDescriptors) {
+    if (!desc.entry.enabled || !desc.available) {
+      continue;
+    }
+    try {
+      const ctx = createPluginContext("outgoing", desc.manifest.id, desc.resolvedConfig);
+      const instance = await desc.plugin.create(ctx);
+      outgoingInstances.set(desc.manifest.id, instance);
+      const unsub = instance.onStateChanged(() => emitState());
+      outgoingUnsubscribers.set(desc.manifest.id, unsub);
+      pluginUnsubscribers.push(unsub);
+    } catch (err) {
+      const code = sanitizeErrorCode(err);
+      pluginFailures.set(`outgoing:${desc.manifest.id}`, code);
+      lastError = code;
+      options.onError?.(err);
+    }
   }
 
-  if (shouldEnableWhatsApp) {
-    const waDir = path.join(baseDir, "channels", "whatsapp");
-    const waAdapters = createHeadlessChannelAdapters(
-      adapters,
-      waDir,
-      options.whatsappSecretStore,
-    );
-    whatsappHandle = await startWhatsAppConnectorService({
-      ...options.whatsappOptions,
-      appName: `${appName} (WhatsApp)`,
-      userDataDir: waDir,
-      adapters: waAdapters,
-      secretStore: waAdapters.secretStore,
-      onOpenControlWindow: (tab) => {
-        const mapped: DesktopNavView = tab === "chats" ? "whatsapp-filters" : "whatsapp";
-        return windowOpener?.(mapped);
-      },
-      onError: options.onError,
-    });
-    whatsappHandle.onStateChanged(() => emitState());
+  // 5. Instantiate incoming plugins
+  for (const desc of incomingDescriptors) {
+    if (!desc.entry.enabled || !desc.available) {
+      continue;
+    }
+    try {
+      const ctx = createPluginContext("incoming", desc.manifest.id, desc.resolvedConfig);
+      const instance = await desc.plugin.create(ctx);
+      incomingInstances.set(desc.manifest.id, instance);
+      const unsub = instance.onStateChanged(() => emitState());
+      incomingUnsubscribers.set(desc.manifest.id, unsub);
+      pluginUnsubscribers.push(unsub);
+    } catch (err) {
+      const code = sanitizeErrorCode(err);
+      pluginFailures.set(`incoming:${desc.manifest.id}`, code);
+      lastError = code;
+      options.onError?.(err);
+    }
+  }
+
+  // 6. Register each enabled incoming source with outgoing plugins
+  for (const desc of incomingDescriptors) {
+    if (!incomingInstances.has(desc.manifest.id)) {
+      continue;
+    }
+    for (const [outgoingId, outgoingInstance] of outgoingInstances.entries()) {
+      if (typeof outgoingInstance.registerSource === "function") {
+        try {
+          await outgoingInstance.registerSource({
+            id: desc.manifest.id,
+            displayName: desc.manifest.displayName,
+            kind: desc.manifest.id,
+          });
+        } catch (err) {
+          const code = sanitizeErrorCode(err);
+          lastError = code;
+          options.onError?.(err);
+          console.error(
+            `Failed to register incoming source "${desc.manifest.id}" on outgoing "${outgoingId}": ${code}`,
+          );
+        }
+      }
+    }
+  }
+
+  // 7. Wire ConnectorRouter
+  router.configureRoutes(config.routes);
+  for (const [outgoingId, outgoingInstance] of outgoingInstances.entries()) {
+    router.registerOutgoing(outgoingId, outgoingInstance);
+  }
+  for (const [incomingId, incomingInstance] of incomingInstances.entries()) {
+    router.registerIncoming(incomingId, incomingInstance);
+  }
+
+  // 8. Start outgoing plugins before incoming plugins so no startup events are missed
+  for (const [outgoingId, outgoingInstance] of Array.from(outgoingInstances.entries())) {
+    try {
+      await outgoingInstance.start();
+    } catch (err) {
+      const code = sanitizeErrorCode(err);
+      pluginFailures.set(`outgoing:${outgoingId}`, code);
+      outgoingInstances.delete(outgoingId);
+      router.unregisterOutgoing(outgoingId);
+      try {
+        outgoingUnsubscribers.get(outgoingId)?.();
+      } catch {
+        // Ignore unsubscribe error during failed-start cleanup
+      }
+      outgoingUnsubscribers.delete(outgoingId);
+      await withBoundedTimeout(
+        Promise.resolve().then(() => outgoingInstance.stop()),
+        shutdownTimeoutMs,
+      ).catch(() => {});
+      lastError = code;
+      options.onError?.(err);
+    }
+  }
+
+  for (const [incomingId, incomingInstance] of Array.from(incomingInstances.entries())) {
+    try {
+      await incomingInstance.start();
+    } catch (err) {
+      const code = sanitizeErrorCode(err);
+      pluginFailures.set(`incoming:${incomingId}`, code);
+      incomingInstances.delete(incomingId);
+      router.unregisterIncoming(incomingId);
+      try {
+        incomingUnsubscribers.get(incomingId)?.();
+      } catch {
+        // Ignore unsubscribe error during failed-start cleanup
+      }
+      incomingUnsubscribers.delete(incomingId);
+      await withBoundedTimeout(
+        Promise.resolve().then(() => incomingInstance.stop()),
+        shutdownTimeoutMs,
+      ).catch(() => {});
+      lastError = code;
+      options.onError?.(err);
+    }
   }
 
   emitState();
+
+  const requireIncomingFilters = (connectorId: string) => {
+    const instance = incomingInstances.get(connectorId);
+    if (!instance) {
+      throw new Error(`Incoming connector "${connectorId}" is unavailable.`);
+    }
+    if (!instance.filters) {
+      throw new Error(`Incoming connector "${connectorId}" does not support chat filters.`);
+    }
+    return instance.filters;
+  };
+
+  let stopped = false;
 
   return {
     acquired: true,
     shell,
     adapters,
-    texting: textingHandle,
-    whatsapp: whatsappHandle,
     getUiState,
     onStateChanged: (listener) => {
       stateListeners.add(listener);
@@ -520,6 +884,36 @@ export async function startDesktopHostService(
     },
     setWindowOpener: (opener) => {
       windowOpener = opener;
+    },
+    invokeAction,
+    filters: {
+      setMode: async (connectorId, mode) => {
+        await requireIncomingFilters(connectorId).setFilterMode(mode);
+        emitState();
+        return getUiState();
+      },
+      toggleExcluded: async (connectorId, externalId, excluded) => {
+        await requireIncomingFilters(connectorId).toggleChatExcluded(externalId, excluded);
+        emitState();
+        return getUiState();
+      },
+      toggleAttachments: async (connectorId, externalId, enabled) => {
+        await requireIncomingFilters(connectorId).toggleChatAttachments(externalId, enabled);
+        emitState();
+        return getUiState();
+      },
+      refreshChats: async (connectorId) => {
+        await requireIncomingFilters(connectorId).refreshChats();
+        emitState();
+        return getUiState();
+      },
+    },
+    routes: {
+      setEnabled: async (incomingId, outgoingId, enabled) => {
+        router.setRouteEnabled(incomingId, outgoingId, enabled);
+        emitState();
+        return getUiState();
+      },
     },
     checkForUpdates: async () => {
       try {
@@ -546,23 +940,48 @@ export async function startDesktopHostService(
     },
     exportDiagnostics: async (scope: DesktopDiagnosticsScope = "all") => {
       const exportedAtIso = new Date().toISOString();
-      const channels: ExportDesktopDiagnosticsResult["snapshot"]["channels"] = {};
-      if ((scope === "all" || scope === "texting") && textingHandle) {
-        const res = await textingHandle.exportDiagnostics();
-        channels.texting = res.snapshot;
+      const incoming: Record<string, SanitizedDiagnosticsSnapshot> = {};
+      const outgoing: Record<string, SanitizedDiagnosticsSnapshot> = {};
+
+      if (scope === "all") {
+        for (const [id, instance] of incomingInstances.entries()) {
+          if (typeof instance.exportDiagnostics === "function") {
+            incoming[id] = await instance.exportDiagnostics();
+          }
+        }
+        for (const [id, instance] of outgoingInstances.entries()) {
+          if (typeof instance.exportDiagnostics === "function") {
+            outgoing[id] = await instance.exportDiagnostics();
+          }
+        }
+      } else if (scope.startsWith("incoming:")) {
+        const id = scope.slice("incoming:".length);
+        const instance = incomingInstances.get(id);
+        if (!instance || typeof instance.exportDiagnostics !== "function") {
+          throw new Error(`Diagnostics unavailable for incoming connector "${id}".`);
+        }
+        incoming[id] = await instance.exportDiagnostics();
+      } else if (scope.startsWith("outgoing:")) {
+        const id = scope.slice("outgoing:".length);
+        const instance = outgoingInstances.get(id);
+        if (!instance || typeof instance.exportDiagnostics !== "function") {
+          throw new Error(`Diagnostics unavailable for outgoing connector "${id}".`);
+        }
+        outgoing[id] = await instance.exportDiagnostics();
+      } else {
+        throw new Error(`Unsupported diagnostics scope "${scope}".`);
       }
-      if ((scope === "all" || scope === "whatsapp") && whatsappHandle) {
-        const res = await whatsappHandle.exportDiagnostics();
-        channels.whatsapp = res.snapshot;
-      }
+
       const snapshot: ExportDesktopDiagnosticsResult["snapshot"] = {
         appName,
         appVersion,
         platform: platformKind,
         exportedAtIso,
-        channels,
+        incoming,
+        outgoing,
       };
-      const fileName = `diagnostics-${scope}-${Date.now()}.json`;
+      const safeScope = scope.replace(/[^a-zA-Z0-9_-]/g, "-") || "all";
+      const fileName = `diagnostics-${safeScope}-${Date.now()}.json`;
       const filePath = path.join(hostPaths.diagnosticsDir, fileName);
       fs.writeFileSync(filePath, `${JSON.stringify(snapshot, null, 2)}\n`, "utf8");
       return {
@@ -571,15 +990,55 @@ export async function startDesktopHostService(
         snapshot,
       };
     },
-    openWebChannelSettings: async () => {
-      await adapters.openExternalUrl(WEB_CHANNEL_SETTINGS_URL);
-    },
     stop: async () => {
+      if (stopped) {
+        return;
+      }
+      stopped = true;
       unsubUpdater();
-      await Promise.allSettled([
-        textingHandle?.stop(),
-        whatsappHandle?.stop(),
-      ]);
+      for (const unsub of pluginUnsubscribers.splice(0)) {
+        try {
+          unsub();
+        } catch (err) {
+          options.onError?.(err);
+        }
+      }
+
+      // Shutdown order (SPEC.md Gap 4):
+      // 1. Stop incoming plugins (bounded timeout, synchronous throw isolated)
+      await Promise.allSettled(
+        Array.from(incomingInstances.entries(), ([id, instance]) =>
+          withBoundedTimeout(
+            Promise.resolve().then(() => instance.stop()),
+            shutdownTimeoutMs,
+            () => {
+              console.warn(`[${id}] incoming_stop_timeout`);
+            },
+          ),
+        ),
+      );
+
+      // 2. Flush & stop ConnectorRouter
+      try {
+        await router.flushAndStop(shutdownTimeoutMs);
+      } catch (err) {
+        options.onError?.(err);
+      }
+
+      // 3. Stop outgoing plugins (bounded timeout, synchronous throw isolated)
+      await Promise.allSettled(
+        Array.from(outgoingInstances.entries(), ([id, instance]) =>
+          withBoundedTimeout(
+            Promise.resolve().then(() => instance.stop()),
+            shutdownTimeoutMs,
+            () => {
+              console.warn(`[${id}] outgoing_stop_timeout`);
+            },
+          ),
+        ),
+      );
+
+      // 4. Dispose shell (tray + single-instance lock release)
       shell?.dispose();
     },
   };

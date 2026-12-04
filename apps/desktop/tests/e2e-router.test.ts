@@ -1,0 +1,456 @@
+import fs from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import type {
+  ConnectorAppConfig,
+  IncomingConnectorInstance,
+  IncomingConnectorPlugin,
+  NormalizedIncomingEvent,
+} from "@mnevie/connector-core";
+import type { ConnectorSnapshot } from "@mnevie/connector-core/ui";
+import {
+  createDirectoryAppPaths,
+  createInMemorySecretStore,
+  getPlatformInfo,
+  type PlatformAdapters,
+} from "@mnevie/connector-kit/platform";
+import { InMemoryIngestionMockServer } from "@mnevie/ingestion-client/testing";
+import { INGESTION_SCOPES } from "@mnevie/ingestion-protocol";
+import mnevieOutgoingPlugin from "@mnevie/outgoing-mnevie";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { startDesktopHostService } from "../src/runtime/desktop-host-service.js";
+
+function createHostAdapters(baseDir: string): PlatformAdapters {
+  const info = { ...getPlatformInfo(), platform: "macos" as const, kind: "macos" as const };
+  return {
+    info,
+    paths: createDirectoryAppPaths(baseDir),
+    secretStore: createInMemorySecretStore(),
+    tray: {
+      setTooltip: () => {},
+      setTitle: () => {},
+      setContextMenu: () => {},
+      onActivate: () => {},
+      getBounds: () => null,
+      destroy: () => {},
+    },
+    loginItem: {
+      isLoginItemEnabled: async () => false,
+      setLoginItemEnabled: async () => {},
+    },
+    notifications: {
+      isSupported: () => false,
+      show: () => {},
+    },
+    permissions: {
+      getSettingsUrl: () => null,
+      openSettings: async () => false,
+    },
+    updater: {
+      checkForUpdates: async () => null,
+      downloadAndInstall: async () => {},
+      quitAndInstall: () => {},
+      onStatus: () => () => {},
+    },
+    openExternalUrl: async () => {},
+    acquireSingleInstanceLock: () => ({ acquired: true, release: () => {} }),
+  };
+}
+
+function createEmitterIncomingPlugin(
+  id: string,
+  displayName: string,
+  emitters: Map<string, (events: readonly NormalizedIncomingEvent[]) => void>,
+): IncomingConnectorPlugin {
+  return {
+    manifest: {
+      apiVersion: "1.0",
+      id,
+      direction: "incoming",
+      displayName,
+      subtitle: `${displayName} emitter`,
+      platforms: ["macos", "windows"],
+      capabilities: { diagnostics: true },
+      configSchema: { type: "object" },
+    },
+    async create(): Promise<IncomingConnectorInstance> {
+      const eventListeners = new Set<(events: readonly NormalizedIncomingEvent[]) => void | Promise<void>>();
+      const stateListeners = new Set<(snap: ConnectorSnapshot) => void>();
+      const snapshot: ConnectorSnapshot = {
+        status: "connected",
+        statusLabel: "Connected",
+        queuedEvents: 0,
+        uiView: { overviewCard: { metrics: [] }, sections: [] },
+      };
+
+      emitters.set(id, (events) => {
+        for (const listener of eventListeners) {
+          void listener(events);
+        }
+      });
+
+      return {
+        async start() {},
+        async stop() {
+          emitters.delete(id);
+        },
+        getSnapshot: () => snapshot,
+        onStateChanged(listener) {
+          stateListeners.add(listener);
+          return () => stateListeners.delete(listener);
+        },
+        onEvents(listener) {
+          eventListeners.add(listener);
+          return () => eventListeners.delete(listener);
+        },
+        async invokeAction() {
+          return { ok: false, errorCode: "unsupported_action" };
+        },
+      };
+    },
+  };
+}
+
+async function waitForCondition(
+  predicate: () => boolean,
+  timeoutMs = 3_000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) {
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  throw new Error(`Timed out after ${timeoutMs}ms waiting for condition`);
+}
+
+describe("DesktopHostService + ConnectorRouter + MnevieOutgoing E2E", () => {
+  const tempDirs: string[] = [];
+
+  afterEach(() => {
+    while (tempDirs.length > 0) {
+      fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
+    }
+  });
+
+  function makeTempDir(): string {
+    const dir = fs.mkdtempSync(path.join(tmpdir(), "mnevie-e2e-router-"));
+    tempDirs.push(dir);
+    return dir;
+  }
+
+  it("delivers D22 events across multiple sources, enforces D15 attachment opt-in, T09 exclusion purge, and stale_generation takeover", async () => {
+    const dir = makeTempDir();
+    const server = new InMemoryIngestionMockServer();
+    const installationId = "inst_e2e_router_1";
+    const bearer = ["test", "e2e", "router", "tok01"].join("_");
+
+    server.seedInstallation({
+      installationId,
+      provider: "sms",
+      captureEnabled: true,
+      generation: 1,
+      minClientVersion: "0.1.0",
+      revoked: false,
+      tenantDeleted: false,
+      filterMode: "opt_out",
+      excludedConversationIds: [],
+      attachmentsEnabledConversationIds: ["chat-opted"],
+      status: "connected",
+    });
+    server.seedToken({
+      token: bearer,
+      installationId,
+      generation: 1,
+      scopes: [...INGESTION_SCOPES],
+    });
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.includes("storage.googleapis.com") || url.includes("/upload/")) {
+        return new Response("", { status: 200 });
+      }
+      return await server.handleRequest(new Request(input, init));
+    };
+
+    const emitters = new Map<string, (events: readonly NormalizedIncomingEvent[]) => void>();
+    const config: ConnectorAppConfig = {
+      incoming: [
+        { id: "apple-messages", package: "@mnevie/test-am", enabled: true, config: {} },
+        { id: "whatsapp", package: "@mnevie/test-wa", enabled: true, config: {} },
+      ],
+      outgoing: [
+        {
+          id: "mnevie",
+          package: "@mnevie/outgoing-mnevie",
+          enabled: true,
+          config: {
+            baseUrl: "https://ingest.mnevie.test/v1",
+            personalToken: bearer,
+            fetchImpl: mockFetch,
+            policyPollIntervalMs: 60_000,
+            drainIntervalMs: 60_000,
+            heartbeatIntervalMs: 60_000,
+            commandPollIntervalMs: 60_000,
+          },
+        },
+      ],
+      routes: [
+        { incomingId: "apple-messages", outgoingId: "mnevie", enabled: true },
+        { incomingId: "whatsapp", outgoingId: "mnevie", enabled: true },
+      ],
+    };
+
+    const host = await startDesktopHostService({
+      userDataDir: dir,
+      platformKind: "macos",
+      adapters: createHostAdapters(dir),
+      connectorsConfig: config,
+      secretStoreFactory: () => createInMemorySecretStore(),
+      pluginOverrides: {
+        "@mnevie/test-am": createEmitterIncomingPlugin("apple-messages", "Apple Messages", emitters),
+        "@mnevie/test-wa": createEmitterIncomingPlugin("whatsapp", "WhatsApp", emitters),
+        "@mnevie/outgoing-mnevie": mnevieOutgoingPlugin,
+      },
+    });
+
+    try {
+      // Per-source isolated stores created under outgoing/mnevie/sources/
+      expect(
+        fs.existsSync(path.join(dir, "outgoing", "mnevie", "sources", "apple-messages", "connector.db")),
+      ).toBe(true);
+      expect(
+        fs.existsSync(path.join(dir, "outgoing", "mnevie", "sources", "whatsapp", "connector.db")),
+      ).toBe(true);
+
+      const unoptedReadSpy = vi.fn(async () =>
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      );
+      const optedPngBytes = Buffer.concat([
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+        Buffer.from("opted-png-payload", "utf8"),
+      ]);
+      const optedReadSpy = vi.fn(async () => optedPngBytes);
+
+      const nowIso = "2026-12-01T12:00:00.000Z";
+      emitters.get("apple-messages")!([
+        {
+          sourceId: "apple-messages",
+          receivedAtIso: nowIso,
+          event: {
+            sourceEventId: "am-msg-unopted",
+            kind: "message.created",
+            occurredAt: nowIso,
+            mode: "live",
+            conversation: { externalId: "chat-unopted", type: "direct", title: "Unopted" },
+            direction: "inbound",
+            sender: {
+              externalId: "+15550000101",
+              identifiers: [{ type: "phone_e164", value: "+15550000101" }],
+            },
+            message: {
+              transport: "imessage",
+              contentType: "image",
+              text: "Photo in unopted chat",
+              attachments: [
+                {
+                  kind: "image",
+                  uploaded: false,
+                  mimeType: "image/png",
+                  sizeBytes: 8,
+                },
+              ],
+            },
+          },
+          attachments: [
+            {
+              attachmentId: "att-unopted",
+              mimeType: "image/png",
+              sizeBytes: 8,
+              readBytes: unoptedReadSpy,
+            },
+          ],
+        },
+        {
+          sourceId: "apple-messages",
+          receivedAtIso: nowIso,
+          event: {
+            sourceEventId: "am-msg-opted",
+            kind: "message.created",
+            occurredAt: nowIso,
+            mode: "live",
+            conversation: { externalId: "chat-opted", type: "direct", title: "Opted" },
+            direction: "inbound",
+            sender: {
+              externalId: "+15550000102",
+              identifiers: [{ type: "phone_e164", value: "+15550000102" }],
+            },
+            message: {
+              transport: "imessage",
+              contentType: "image",
+              text: "Photo in opted chat",
+              attachments: [
+                {
+                  kind: "image",
+                  uploaded: false,
+                  mimeType: "image/png",
+                  sizeBytes: optedPngBytes.length,
+                },
+              ],
+            },
+          },
+          attachments: [
+            {
+              attachmentId: "att-opted",
+              mimeType: "image/png",
+              sizeBytes: optedPngBytes.length,
+              readBytes: optedReadSpy,
+            },
+          ],
+        },
+      ]);
+
+      emitters.get("whatsapp")!([
+        {
+          sourceId: "whatsapp",
+          receivedAtIso: nowIso,
+          event: {
+            sourceEventId: "wa-msg-1",
+            kind: "message.created",
+            occurredAt: nowIso,
+            mode: "live",
+            conversation: { externalId: "wa-chat-1", type: "direct", title: "WA Chat" },
+            direction: "inbound",
+            sender: {
+              externalId: "+15550000103",
+              identifiers: [{ type: "phone_e164", value: "+15550000103" }],
+            },
+            message: {
+              transport: "whatsapp",
+              contentType: "text",
+              text: "Hello from WhatsApp",
+            },
+          },
+        },
+      ]);
+
+      // Wait for ConnectorRouter to deliver batches into MnevieOutgoingInstance
+      await waitForCondition(() => {
+        const mnevieSlot = host.getUiState().outgoing.find((s) => s.manifest.id === "mnevie");
+        return (mnevieSlot?.snapshot?.queuedEvents ?? 0) === 3;
+      });
+
+      // D15: unopted chat NEVER invoked readBytes(); opted chat DID invoke readBytes()
+      expect(unoptedReadSpy).not.toHaveBeenCalled();
+      expect(optedReadSpy).toHaveBeenCalledTimes(1);
+
+      // Drain to InMemoryIngestionMockServer
+      const drainRes = await host.invokeAction("outgoing", "mnevie", "drain_now");
+      expect(drainRes.ok).toBe(true);
+      expect(drainRes.data).toEqual({ drained: 3, quarantined: 0 });
+
+      const stored = server.getStoredEvents(installationId);
+      expect(stored.map((e) => e.sourceEventId)).toEqual([
+        "am-msg-unopted",
+        "am-msg-opted",
+        "wa-msg-1",
+      ]);
+
+      // T09: conversation.upserted with excluded: true purges spooled events for that chat
+      emitters.get("whatsapp")!([
+        {
+          sourceId: "whatsapp",
+          receivedAtIso: nowIso,
+          event: {
+            sourceEventId: "wa-msg-to-purge",
+            kind: "message.created",
+            occurredAt: nowIso,
+            mode: "live",
+            conversation: { externalId: "wa-chat-purge", type: "direct", title: "Purge Me" },
+            direction: "inbound",
+            sender: {
+              externalId: "+15550000104",
+              identifiers: [{ type: "phone_e164", value: "+15550000104" }],
+            },
+            message: {
+              transport: "whatsapp",
+              contentType: "text",
+              text: "Should be purged",
+            },
+          },
+        },
+      ]);
+      await waitForCondition(() => {
+        const mnevieSlot = host.getUiState().outgoing.find((s) => s.manifest.id === "mnevie");
+        return (mnevieSlot?.snapshot?.queuedEvents ?? 0) === 1;
+      });
+
+      emitters.get("whatsapp")!([
+        {
+          sourceId: "whatsapp",
+          receivedAtIso: nowIso,
+          event: {
+            sourceEventId: "wa-conv-exclude",
+            kind: "conversation.upserted",
+            occurredAt: nowIso,
+            mode: "live",
+            conversation: { externalId: "wa-chat-purge", type: "direct", title: "Purge Me" },
+            excluded: true,
+          },
+        },
+      ]);
+      // Wait for Router delivery + T09 purge (message event purged; scrubbed tombstone remains spooled)
+      await waitForCondition(() => {
+        const routes = host.getUiState().routes;
+        const waRoute = routes.find((r) => r.incomingId === "whatsapp" && r.outgoingId === "mnevie");
+        return (waRoute?.deliveredEvents ?? 0) >= 3;
+      });
+
+      const purgeDrainRes = await host.invokeAction("outgoing", "mnevie", "drain_now");
+      expect(purgeDrainRes.ok).toBe(true);
+      const storedIdsAfterPurge = server.getStoredEvents(installationId).map((e) => e.sourceEventId);
+      expect(storedIdsAfterPurge).not.toContain("wa-msg-to-purge");
+      expect(storedIdsAfterPurge).toContain("wa-conv-exclude");
+
+      // Stale generation takeover: advancing generation on server causes 409 takeover_displaced on drain
+      emitters.get("apple-messages")!([
+        {
+          sourceId: "apple-messages",
+          receivedAtIso: nowIso,
+          event: {
+            sourceEventId: "am-msg-stale",
+            kind: "message.created",
+            occurredAt: nowIso,
+            mode: "live",
+            conversation: { externalId: "chat-opted", type: "direct" },
+            direction: "inbound",
+            sender: {
+              externalId: "+15550000102",
+              identifiers: [{ type: "phone_e164", value: "+15550000102" }],
+            },
+            message: {
+              transport: "imessage",
+              contentType: "text",
+              text: "Before takeover",
+            },
+          },
+        },
+      ]);
+      await waitForCondition(() => {
+        const mnevieSlot = host.getUiState().outgoing.find((s) => s.manifest.id === "mnevie");
+        return (mnevieSlot?.snapshot?.queuedEvents ?? 0) === 1;
+      });
+
+      server.advanceGeneration(installationId);
+      const staleDrain = await host.invokeAction("outgoing", "mnevie", "drain_now");
+      expect(staleDrain.ok).toBe(true);
+      expect(staleDrain.data).toEqual({ drained: 0, quarantined: 0 });
+
+      const displacedSlot = host.getUiState().outgoing.find((s) => s.manifest.id === "mnevie")!;
+      expect(displacedSlot.snapshot?.status).toBe("takeover_displaced");
+    } finally {
+      await host.stop();
+    }
+  });
+});

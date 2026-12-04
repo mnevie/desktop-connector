@@ -9,7 +9,7 @@ import {
   EncryptedSignalStore,
   createElectronUtilityProcessTransport,
   serializeWithBufferJson,
-} from "@mnevie/channel-whatsapp";
+} from "@mnevie/incoming-whatsapp";
 import { createContentFreeCrashReporter } from "@mnevie/connector-kit/diagnostics";
 import {
   ElectronSafeStorageSecretStore,
@@ -121,28 +121,37 @@ async function runDesktopElectronSmoke(): Promise<{
       await smokeWindow.loadFile(assets.appHtmlPath);
       const title = await smokeWindow.webContents.executeJavaScript("document.title");
       assert.equal(title, DESKTOP_CONNECTOR_APP_NAME);
+      const bridgeType = await smokeWindow.webContents.executeJavaScript(
+        "typeof window.messagingConnector",
+      );
+      assert.equal(bridgeType, "object");
     } finally {
       smokeWindow.destroy();
     }
 
-    // Verify DesktopHostService boots cleanly in isolated temp dir.
+    // Verify DesktopHostService boots cleanly via connectors.config.json in isolated temp dir.
     const hostDir = path.join(tempDir, "host");
     const hostService = await startDesktopHostService({
       userDataDir: hostDir,
-      textingSecretStore: createInMemorySecretStore(),
-      whatsappSecretStore: createInMemorySecretStore(),
-      textingOptions: {
-        autoStartSync: false,
-        watchChatDb: false,
-      },
-      whatsappOptions: {
-        autoStartWorker: false,
+      secretStoreFactory: () => createInMemorySecretStore(),
+      pluginConfigOverrides: {
+        "apple-messages": {
+          autoStartSync: false,
+          watchChatDb: false,
+        },
+        whatsapp: {
+          autoStartWorker: false,
+        },
       },
     });
     assert.equal(hostService.acquired, true);
     const uiState = hostService.getUiState();
-    assert.equal(uiState.whatsapp.available, true);
-    assert.equal(uiState.texting.available, getPlatformKind() === "macos");
+    const waSlot = uiState.incoming.find((slot) => slot.manifest.id === "whatsapp");
+    const appleSlot = uiState.incoming.find((slot) => slot.manifest.id === "apple-messages");
+    const mnevieSlot = uiState.outgoing.find((slot) => slot.manifest.id === "mnevie");
+    assert.equal(waSlot?.available, true);
+    assert.equal(appleSlot?.available, getPlatformKind() === "macos");
+    assert.equal(mnevieSlot?.available, true);
     await hostService.stop();
 
     return {
@@ -172,15 +181,24 @@ async function startInteractiveDesktopConnector(): Promise<void> {
     clientVersion: DESKTOP_CONNECTOR_VERSION,
     getContext: () => {
       const state = serviceHandle?.getUiState();
-      const wa = state?.whatsapp.state;
+      if (!state) {
+        return {};
+      }
+      const slots = [...state.incoming, ...state.outgoing];
+      const queuedEvents = slots.reduce(
+        (sum, slot) => sum + (slot.snapshot?.queuedEvents ?? 0),
+        0,
+      );
+      const queueAgeSec = slots.reduce(
+        (max, slot) => Math.max(max, slot.snapshot?.queueAgeSec ?? 0),
+        0,
+      );
       return {
-        installationId: wa?.installationId ?? null,
-        counters: wa
-          ? {
-              queuedEvents: wa.queuedEvents,
-              queueAgeSec: wa.queueAgeSec,
-            }
-          : undefined,
+        installationId: null,
+        counters: {
+          queuedEvents,
+          queueAgeSec,
+        },
       };
     },
     writeReport: (report) => {
@@ -240,7 +258,7 @@ async function startInteractiveDesktopConnector(): Promise<void> {
     await windowController?.open(view);
   });
 
-  await windowController.open("overview");
+  await windowController.open({ kind: "overview" });
 }
 
 const isSmokeMode =

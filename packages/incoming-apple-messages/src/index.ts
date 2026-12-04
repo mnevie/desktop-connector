@@ -1,0 +1,11 @@
+export * from "./contacts/contacts-adapter.js";
+export * from "./decoder/typedstream.js";
+export * from "./mapper/texting-to-ingest.js";
+export * from "./media/local-attachments.js";
+export * from "./reader/chat-db-reader.js";
+export * from "./reader/schema-guard.js";
+export * from "./runtime/apple-messages-connector.js";
+export * from "./store/texting-prefs.js";
+export * from "./types.js";
+export * from "./ui-view.js";
+export { appleMessagesIncomingPlugin, plugin, default } from "./plugin.js";
