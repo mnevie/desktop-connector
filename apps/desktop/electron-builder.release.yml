@@ -1,5 +1,5 @@
-appId: com.mnevie.desktop-connector
-productName: Mnevie Connector
+appId: com.mnevie.messaging-connector
+productName: Messaging Connector
 electronVersion: "45.6.0"
 asar: true
 asarUnpack:
@@ -17,7 +17,7 @@ extraMetadata:
   main: dist/main.js
 publish:
   - provider: generic
-    url: https://github.com/mnevie/desktop-connector/releases/latest/download
+    url: https://github.com/mnevie/messaging-connector/releases/latest/download
 mac:
   category: public.app-category.productivity
   hardenedRuntime: true

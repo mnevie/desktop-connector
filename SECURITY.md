@@ -5,7 +5,7 @@
 Please **do not** report security vulnerabilities through public GitHub issues, discussions, or pull requests.
 
 Report security vulnerabilities privately via GitHub Private Vulnerability Reporting:
-- https://github.com/mnevie/whatsapp-connector/security/advisories/new
+- https://github.com/mnevie/messaging-connector/security/advisories/new
 
 ## Triage SLA
 
@@ -24,7 +24,7 @@ Never include personal or sensitive data in vulnerability reports, crash dumps, 
 
 ## Architectural Security Posture
 
-`mnevie/whatsapp-connector` runs locally on the user's computer and communicates exclusively over HTTPS with the Mnevie Universal Ingestion API (`https://ingest.mnevie.com/v1`):
+`mnevie/messaging-connector` runs locally on the user's computer and communicates exclusively over HTTPS with the Mnevie Universal Ingestion API (`https://ingest.mnevie.com/v1`):
 - WhatsApp linked-device sessions remain strictly on the user's local machine.
 - Mnevie servers enforce tenant isolation, generation fencing, and ingestion policy authoritatively.
 - Zero internal cluster credentials, database connections, or LLM API keys exist in this repository.

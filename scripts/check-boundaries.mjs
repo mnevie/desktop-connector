@@ -10,7 +10,7 @@ export const ALLOWED_MNEVIE_PACKAGES = new Set([
   "@mnevie/connector-kit",
   "@mnevie/channel-texting",
   "@mnevie/channel-whatsapp",
-  "@mnevie/desktop-connector",
+  "@mnevie/messaging-connector",
 ]);
 
 const FORBIDDEN_BAILEYS_PACKAGES = new Set([

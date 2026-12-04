@@ -6,7 +6,7 @@ import path from "node:path";
 import { checkBoundaries } from "./check-boundaries.mjs";
 
 function withTempWorkspace(setupFn) {
-  const dir = fs.mkdtempSync(path.join(tmpdir(), "mnevie-dc-boundary-"));
+  const dir = fs.mkdtempSync(path.join(tmpdir(), "mnevie-mc-boundary-"));
   try {
     setupFn(dir);
   } finally {
@@ -62,5 +62,23 @@ test("checkBoundaries rejects deep relative cross-package imports in apps/deskto
       `import { x } from "${deep}";\n`,
     );
     assert.throws(() => checkBoundaries(dir), /Deep cross-package relative import forbidden/);
+  });
+});
+
+test("checkBoundaries allows @mnevie/messaging-connector and rejects legacy @mnevie/desktop-connector", () => {
+  withTempWorkspace((dir) => {
+    fs.mkdirSync(path.join(dir, "apps/desktop/src"), { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, "apps/desktop/src/ok.ts"),
+      'import "@mnevie/messaging-connector";\n',
+    );
+    assert.equal(checkBoundaries(dir).sourceFilesChecked, 1);
+
+    const legacyPkg = ["@mnevie", "desktop-connector"].join("/");
+    fs.writeFileSync(
+      path.join(dir, "apps/desktop/src/bad.ts"),
+      `import "${legacyPkg}";\n`,
+    );
+    assert.throws(() => checkBoundaries(dir), /Forbidden private @mnevie package/);
   });
 });

@@ -42,11 +42,11 @@ import type {
   ExportDesktopDiagnosticsResult,
 } from "../ui/ipc-types.js";
 
-export const DESKTOP_CONNECTOR_APP_NAME = "Mnevie Connector" as const;
-export const DESKTOP_CONNECTOR_APP_ID = "com.mnevie.desktop-connector" as const;
+export const DESKTOP_CONNECTOR_APP_NAME = "Messaging Connector" as const;
+export const DESKTOP_CONNECTOR_APP_ID = "com.mnevie.messaging-connector" as const;
 export const DESKTOP_CONNECTOR_VERSION = "0.1.0" as const;
 export const DEFAULT_DESKTOP_UPDATE_FEED_URL =
-  "https://github.com/mnevie/desktop-connector/releases/latest/download" as const;
+  "https://github.com/mnevie/messaging-connector/releases/latest/download" as const;
 export const WEB_CHANNEL_SETTINGS_URL =
   "https://mnevie.com/settings/whatsapp-channels" as const;
 
@@ -266,7 +266,7 @@ export async function startDesktopHostService(
     adapters = options.adapters;
   } else if (inElectron) {
     adapters = createElectronPlatformAdapters({
-      appSubdir: "mnevie-desktop-connector",
+      appSubdir: "messaging-connector",
       userDataDir: options.userDataDir,
       clientVersion: appVersion,
       trayIconPath: options.trayIconPath ?? resolveDefaultTrayIconPath(),
@@ -277,7 +277,7 @@ export async function startDesktopHostService(
     });
   } else {
     adapters = createFallbackNonElectronAdapters(
-      options.userDataDir ?? path.join(process.cwd(), ".data", "mnevie-desktop-connector"),
+      options.userDataDir ?? path.join(process.cwd(), ".data", "messaging-connector"),
       platformKind,
     );
   }
@@ -446,7 +446,7 @@ export async function startDesktopHostService(
       downloadAndInstallUpdate: async () => getUiState(),
       quitAndInstallUpdate: () => {},
       exportDiagnostics: async () => {
-        throw new Error("Desktop connector instance lock not acquired.");
+        throw new Error("Messaging Connector instance lock not acquired.");
       },
       openWebChannelSettings: async () => {},
       stop: async () => {},

@@ -3,10 +3,10 @@ import js from "@eslint/js";
 import tseslint from "typescript-eslint";
 
 const PLATFORM_BAN_MESSAGE =
-  "Direct process.platform / os.platform() access is forbidden in desktop-connector. Delegate via @mnevie/connector-kit/platform (ADR-005 D06).";
+  "Direct process.platform / os.platform() access is forbidden in messaging-connector. Delegate via @mnevie/connector-kit/platform (ADR-005 D06).";
 
 const OS_API_BAN_MESSAGE =
-  "Direct OS-specific APIs (safeStorage, Tray, Notification, app.getPath, app.setLoginItemSettings) are forbidden in desktop-connector. Delegate via @mnevie/connector-kit/platform (ADR-005 D06).";
+  "Direct OS-specific APIs (safeStorage, Tray, Notification, app.getPath, app.setLoginItemSettings) are forbidden in messaging-connector. Delegate via @mnevie/connector-kit/platform (ADR-005 D06).";
 
 export default tseslint.config(
   {
