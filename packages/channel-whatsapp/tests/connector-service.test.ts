@@ -974,4 +974,85 @@ describe("WhatsAppConnectorService full runtime integration", () => {
     await svc.stop();
     controller.dispose();
   });
+
+  it("does not mask requires_reconnect as connected when Baileys emits open while runtime is authPaused", async () => {
+    const baseDir = fs.mkdtempSync(path.join(tmpdir(), "wa-svc-authpaused-"));
+    tempDirs.push(baseDir);
+    const server = new InMemoryIngestionMockServer({ now: () => new Date(1_780_000_000_000) });
+    const bearer = ["test", "wa", "authpaused", "tok01"].join("_");
+    server.seedInstallation({
+      installationId: "inst_wa_authpaused",
+      provider: "whatsapp",
+      captureEnabled: true,
+      generation: 1,
+      minClientVersion: "0.1.0",
+      revoked: false,
+      tenantDeleted: false,
+      filterMode: "opt_out",
+      excludedConversationIds: [],
+      attachmentsEnabledConversationIds: [],
+      status: "connected",
+    });
+    server.seedToken({
+      token: bearer,
+      installationId: "inst_wa_authpaused",
+      generation: 1,
+      scopes: [...INGESTION_SCOPES],
+    });
+
+    const ev = new EventEmitter();
+    const { port, transport } = createPortPair();
+    const controller = createBaileysWorkerController(port, {
+      resolveVersion: async () => [2, 3000, 1057137051],
+      socketFactory: () =>
+        ({
+          ev,
+          user: { id: "15550001111:1@s.whatsapp.net", name: "Pat" },
+          sendPresenceUpdate: vi.fn().mockResolvedValue(undefined),
+          resyncAppState: vi.fn().mockResolvedValue(undefined),
+          requestPairingCode: vi.fn().mockResolvedValue("ABCD-1234"),
+          end: vi.fn(),
+          logout: vi.fn().mockResolvedValue(undefined),
+        }) as unknown as WASocket,
+    });
+
+    const svc = await startWhatsAppConnectorService({
+      baseUrl: "https://ingest.mnevie.test/v1",
+      personalToken: bearer,
+      adapters: createTestAdapters(baseDir),
+      fetchImpl: (input, init) => server.handleRequest(new Request(input, init)),
+      policyPollIntervalMs: 60_000,
+      drainIntervalMs: 60_000,
+      heartbeatIntervalMs: 60_000,
+      commandPollIntervalMs: 60_000,
+      createWorkerTransport: () => transport,
+    });
+
+    await svc.acceptRiskDisclosure();
+    await svc.startBaileys({ pairingCodeMode: false });
+
+    // Force runtime into authPaused (requires_reconnect).
+    await svc.runtime!.errorHandler.handleError(
+      new (await import("@mnevie/connector-kit/auth")).OAuthAuthError({
+        reason: "requires_reconnect",
+        wipeRequired: false,
+        message: "Simulated auth pause",
+      }),
+    );
+    expect(svc.runtime!.isAuthPaused()).toBe(true);
+    expect(svc.getUiState().shellStatus).toBe("requires_reconnect");
+
+    // Baileys reconnects and emits open -> shellStatus MUST remain requires_reconnect.
+    ev.emit("connection.update", { connection: "open" });
+    await vi.waitFor(
+      () => {
+        expect(svc.getUiState().pairingState).toBe("paired");
+      },
+      { timeout: 5_000 },
+    );
+    expect(svc.getUiState().shellStatus).toBe("requires_reconnect");
+
+    await svc.stop();
+    controller.dispose();
+  });
 });

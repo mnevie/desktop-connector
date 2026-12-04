@@ -1286,10 +1286,23 @@ export async function startTextingConnectorService(
           initialSyncDone: true,
         });
         prefsStore!.markConnected(anchorDate.toISOString());
-        await shell.setState({
-          status: isEffectiveCapturePaused() ? "paused" : "connected",
-          accountLabel: accountLabel ?? undefined,
-        });
+        if (runtime?.updateGate.isIngestionPaused()) {
+          await shell.setState({
+            status: "update_required",
+            statusDetail: "connector_too_old",
+            accountLabel: accountLabel ?? undefined,
+          });
+        } else if (runtime?.isAuthPaused()) {
+          await shell.setState({
+            status: "requires_reconnect",
+            accountLabel: accountLabel ?? undefined,
+          });
+        } else {
+          await shell.setState({
+            status: isEffectiveCapturePaused() ? "paused" : "connected",
+            accountLabel: accountLabel ?? undefined,
+          });
+        }
         if (isStoreUnavailable()) {
           return;
         }
