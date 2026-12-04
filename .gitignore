@@ -16,11 +16,9 @@ Thumbs.db
 !.env.example
 .pnpm-store/
 *.db
-!packages/channel-texting/tests/fixtures/*.db
-*.db
-!packages/channel-texting/tests/fixtures/*.db-wal
-*.db
-!packages/channel-texting/tests/fixtures/*.db-shm
+!packages/incoming-apple-messages/tests/fixtures/*.db
+!packages/incoming-apple-messages/tests/fixtures/*.db-wal
+!packages/incoming-apple-messages/tests/fixtures/*.db-shm
 *.sqlite*
 *.dmg
 *.exe

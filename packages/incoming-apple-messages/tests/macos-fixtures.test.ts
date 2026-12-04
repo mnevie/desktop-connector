@@ -268,9 +268,11 @@ describe("Per-macOS chat.db Fixture Matrix (14 / 15 / 26) & Unknown-Schema Auto-
     for (const spec of MACOS_FIXTURE_SPECS) {
       const target = path.join(tmpOut, spec.fileName);
       populateMacOsChatDbFixture(target, spec.variant);
-      const r1 = ChatDbReader.open({ dbPath: target });
-      const r2 = ChatDbReader.open({ dbPath: path.join(FIXTURES_DIR, spec.fileName) });
+      let r1: ChatDbReader | undefined;
+      let r2: ChatDbReader | undefined;
       try {
+        r1 = ChatDbReader.open({ dbPath: target });
+        r2 = ChatDbReader.open({ dbPath: path.join(FIXTURES_DIR, spec.fileName) });
         expect(r1.schemaFamily).toBe(r2.schemaFamily);
         expect(r1.clientVersion).toBe(r2.clientVersion);
         expect(r1.listChats({ limit: 50, offset: 0 }).length).toBe(
@@ -280,8 +282,8 @@ describe("Per-macOS chat.db Fixture Matrix (14 / 15 / 26) & Unknown-Schema Auto-
           r2.readMessagesAfterRowId({ afterRowId: 0, limit: 100 }).length,
         );
       } finally {
-        r1.close();
-        r2.close();
+        r1?.close();
+        r2?.close();
       }
     }
     assertNoSqliteSidecars(tmpOut);
