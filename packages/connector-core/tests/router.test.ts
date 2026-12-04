@@ -6,6 +6,7 @@ import {
   type IncomingConnectorInstance,
   type NormalizedIncomingEvent,
   type OutgoingConnectorInstance,
+  type RouteStatusView,
 } from "../src/index.js";
 import { createSyntheticNormalizedIncomingEvent } from "../src/testing/index.js";
 
@@ -404,5 +405,367 @@ describe("ConnectorRouter", () => {
     expect(warnings.some((w) => w.code === "route_flush_timeout_dropped")).toBe(true);
 
     releaseGate();
+  });
+
+  it("disables (in1, out2) independently while (in1, out1) and (in2, out2) continue delivering", async () => {
+    const router = new ConnectorRouter();
+    const in1 = makeMockIncoming();
+    const in2 = makeMockIncoming();
+    const out1Log: string[] = [];
+    const out2Log: string[] = [];
+
+    router.registerIncoming("in1", in1.instance);
+    router.registerIncoming("in2", in2.instance);
+    router.registerOutgoing(
+      "out1",
+      makeMockOutgoing(async (sourceId, events) => {
+        for (const ev of events) out1Log.push(`${sourceId}:${ev.event.sourceEventId}`);
+      }),
+    );
+    router.registerOutgoing(
+      "out2",
+      makeMockOutgoing(async (sourceId, events) => {
+        for (const ev of events) out2Log.push(`${sourceId}:${ev.event.sourceEventId}`);
+      }),
+    );
+
+    router.configureRoutes([
+      { incomingId: "in1", outgoingId: "out1", enabled: true },
+      { incomingId: "in1", outgoingId: "out2", enabled: true },
+      { incomingId: "in2", outgoingId: "out2", enabled: true },
+    ]);
+    router.ensureRouteMatrix(["in1", "in2"], ["out1", "out2"]);
+
+    // Unconfigured (in2, out1) defaults to disabled
+    expect(router.getRouteStatus("in2", "out1")?.enabled).toBe(false);
+
+    // Disable only (in1, out2)
+    router.setRouteEnabled("in1", "out2", false);
+
+    in1.emit([createSyntheticNormalizedIncomingEvent("in1", { sourceEventId: "m1" })]);
+    in2.emit([createSyntheticNormalizedIncomingEvent("in2", { sourceEventId: "m2" })]);
+
+    await router.flushAndStop(500);
+
+    expect(out1Log).toEqual(["in1:m1"]);
+    expect(out2Log).toEqual(["in2:m2"]);
+    expect(router.getRouteStatus("in1", "out1")?.deliveredEvents).toBe(1);
+    expect(router.getRouteStatus("in1", "out2")?.deliveredEvents).toBe(0);
+    expect(router.getRouteStatus("in2", "out2")?.deliveredEvents).toBe(1);
+    expect(router.getRouteStatus("in2", "out1")?.deliveredEvents).toBe(0);
+  });
+
+  it("supports per-route maxQueueSize and isolates slow/failing out2 from fast out1", async () => {
+    const router = new ConnectorRouter({
+      maxQueueSize: 10,
+      routeMaxQueueSizes: {
+        "in1=>out2": 2,
+      },
+    });
+    const in1 = makeMockIncoming();
+    const out1Delivered: string[] = [];
+    const out2Delivered: string[] = [];
+
+    let releaseOut2!: () => void;
+    const out2Gate = new Promise<void>((resolve) => {
+      releaseOut2 = resolve;
+    });
+    let failFirstOut2 = true;
+
+    router.registerIncoming("in1", in1.instance);
+    router.registerOutgoing(
+      "out1",
+      makeMockOutgoing(async (_sourceId, events) => {
+        for (const ev of events) out1Delivered.push(ev.event.sourceEventId);
+      }),
+    );
+    router.registerOutgoing(
+      "out2",
+      makeMockOutgoing(async (_sourceId, events) => {
+        await out2Gate;
+        if (failFirstOut2) {
+          failFirstOut2 = false;
+          throw new Error("out2_transient_error");
+        }
+        for (const ev of events) out2Delivered.push(ev.event.sourceEventId);
+      }),
+    );
+
+    router.configureRoutes([
+      { incomingId: "in1", outgoingId: "out1", enabled: true },
+      { incomingId: "in1", outgoingId: "out2", enabled: true },
+    ]);
+
+    // First batch enters out2 in-flight and blocks on out2Gate, while out1 delivers immediately
+    in1.emit([createSyntheticNormalizedIncomingEvent("in1", { sourceEventId: "e1" })]);
+    await flushMicrotasks();
+    expect(out1Delivered).toEqual(["e1"]);
+
+    // Send 4 more events while out2 is blocked: out2 cap is 2 so e2 & e3 drop, keeping e4 & e5
+    for (const id of ["e2", "e3", "e4", "e5"]) {
+      in1.emit([createSyntheticNormalizedIncomingEvent("in1", { sourceEventId: id })]);
+      await flushMicrotasks();
+    }
+
+    expect(out1Delivered).toEqual(["e1", "e2", "e3", "e4", "e5"]);
+    expect(router.getRouteStatus("in1", "out1")).toMatchObject({
+      queuedEvents: 0,
+      droppedEvents: 0,
+      deliveredEvents: 5,
+      failedDeliveries: 0,
+      lastError: null,
+    });
+    expect(router.getRouteStatus("in1", "out2")).toMatchObject({
+      queuedEvents: 2,
+      droppedEvents: 2,
+      deliveredEvents: 0,
+      failedDeliveries: 0,
+    });
+
+    // Shrink cap dynamically via setRouteMaxQueueSize on another route
+    router.setRouteEnabled("in2", "out2", true, { maxQueueSize: 5 });
+    router.setRouteMaxQueueSize("in2", "out2", 3);
+    expect(() => router.setRouteMaxQueueSize("in2", "out2", 0)).toThrow(RangeError);
+
+    // Release out2: first batch fails, remaining queued e4, e5 succeed
+    releaseOut2();
+    await flushMicrotasks();
+    await router.flushAndStop(500);
+
+    expect(out2Delivered).toEqual(["e4", "e5"]);
+    expect(router.getRouteStatus("in1", "out2")).toMatchObject({
+      queuedEvents: 0,
+      droppedEvents: 2,
+      deliveredEvents: 2,
+      failedDeliveries: 1,
+      lastError: null,
+    });
+  });
+
+  it("emits coalesced onRouteChanged updates on toggle, queue growth, delivery, and error", async () => {
+    const warnings: string[] = [];
+    const router = new ConnectorRouter({
+      maxQueueSize: 2,
+      logger: {
+        info() {},
+        warn(code) {
+          warnings.push(code);
+        },
+        error() {},
+      },
+    });
+
+    const emissions: Array<RouteStatusView[]> = [];
+    const unsub = router.onRouteChanged((routes) => {
+      emissions.push(routes.map((r) => ({ ...r })));
+    });
+    // Throwing listener must be isolated
+    const unsubBad = router.onRouteChanged(() => {
+      throw new Error("listener_boom");
+    });
+
+    let shouldFail = false;
+    let releaseGate!: () => void;
+    let gate = new Promise<void>((resolve) => {
+      releaseGate = resolve;
+    });
+
+    router.registerOutgoing(
+      "sink",
+      makeMockOutgoing(async () => {
+        await gate;
+        if (shouldFail) {
+          throw new Error("sink_error");
+        }
+      }),
+    );
+
+    // Synchronous configureRoutes + ensureRouteMatrix coalesce into 1 emission
+    router.configureRoutes([{ incomingId: "src", outgoingId: "sink", enabled: true }]);
+    router.ensureRouteMatrix(["src", "src2"], ["sink"]);
+    await Promise.resolve();
+    expect(emissions).toHaveLength(1);
+    expect(emissions[0]).toHaveLength(2);
+    expect(warnings).toContain("route_listener_failed");
+    unsubBad();
+
+    // Enqueue triggers queuedEvents > 0 emission, then release triggers deliveredEvents > 0
+    router.dispatch("src", [createSyntheticNormalizedIncomingEvent("src", { sourceEventId: "a1" })]);
+    await Promise.resolve();
+    expect(emissions.some((snap) => snap.some((r) => r.queuedEvents === 1))).toBe(true);
+
+    releaseGate();
+    await flushMicrotasks();
+    expect(emissions.some((snap) => snap.some((r) => r.deliveredEvents === 1 && r.queuedEvents === 0))).toBe(
+      true,
+    );
+
+    // Error triggers failedDeliveries + lastError emission
+    shouldFail = true;
+    gate = Promise.resolve();
+    router.dispatch("src", [createSyntheticNormalizedIncomingEvent("src", { sourceEventId: "a2" })]);
+    await flushMicrotasks();
+    expect(
+      emissions.some((snap) =>
+        snap.some((r) => r.failedDeliveries === 1 && r.lastError === "sink_error"),
+      ),
+    ).toBe(true);
+
+    // Toggle disabled triggers enabled: false emission
+    const countBeforeToggle = emissions.length;
+    router.setRouteEnabled("src", "sink", false);
+    await Promise.resolve();
+    expect(emissions.length).toBeGreaterThan(countBeforeToggle);
+    expect(emissions.at(-1)?.find((r) => r.incomingId === "src")?.enabled).toBe(false);
+
+    // Unsubscribe stops further notifications
+    const countAfterUnsub = emissions.length;
+    unsub();
+    router.setRouteEnabled("src", "sink", true);
+    await Promise.resolve();
+    expect(emissions).toHaveLength(countAfterUnsub);
+
+    await router.flushAndStop(500);
+  });
+
+  it("clears buffered events and stops delivery cleanly when disabling a route mid-queue or same-tick", async () => {
+    const router = new ConnectorRouter();
+    let releaseGate!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseGate = resolve;
+    });
+    const delivered: string[] = [];
+
+    router.registerOutgoing(
+      "sink",
+      makeMockOutgoing(async (_sourceId, events) => {
+        await gate;
+        for (const ev of events) {
+          delivered.push(ev.event.sourceEventId);
+        }
+      }),
+    );
+    router.setRouteEnabled("src", "sink", true);
+
+    // Put e1 in flight, then buffer e2, e3, e4
+    router.dispatch("src", [createSyntheticNormalizedIncomingEvent("src", { sourceEventId: "e1" })]);
+    await Promise.resolve();
+    router.dispatch("src", [
+      createSyntheticNormalizedIncomingEvent("src", { sourceEventId: "e2" }),
+      createSyntheticNormalizedIncomingEvent("src", { sourceEventId: "e3" }),
+    ]);
+    router.dispatch("src", [createSyntheticNormalizedIncomingEvent("src", { sourceEventId: "e4" })]);
+    expect(router.getRouteStatus("src", "sink")?.queuedEvents).toBe(3);
+
+    // Disable route while buffered: queue clears cleanly without inflating droppedEvents
+    router.setRouteEnabled("src", "sink", false);
+    expect(router.getRouteStatus("src", "sink")).toMatchObject({
+      enabled: false,
+      queuedEvents: 0,
+      droppedEvents: 0,
+    });
+
+    // Post-disable dispatch is ignored
+    router.dispatch("src", [createSyntheticNormalizedIncomingEvent("src", { sourceEventId: "ignored" })]);
+    expect(router.getRouteStatus("src", "sink")?.queuedEvents).toBe(0);
+
+    // Re-enable while e1 is still in flight and dispatch e5: only e1 and e5 deliver
+    router.setRouteEnabled("src", "sink", true);
+    router.dispatch("src", [createSyntheticNormalizedIncomingEvent("src", { sourceEventId: "e5" })]);
+
+    releaseGate();
+    await router.flushAndStop(500);
+    expect(delivered).toEqual(["e1", "e5"]);
+
+    // Same-tick dispatch + disable before drain microtask cancels delivery
+    const router2 = new ConnectorRouter();
+    const delivered2: string[] = [];
+    router2.registerOutgoing(
+      "sink",
+      makeMockOutgoing(async (_sourceId, events) => {
+        for (const ev of events) {
+          delivered2.push(ev.event.sourceEventId);
+        }
+      }),
+    );
+    router2.setRouteEnabled("src", "sink", true);
+    router2.dispatch("src", [createSyntheticNormalizedIncomingEvent("src", { sourceEventId: "same-tick" })]);
+    router2.setRouteEnabled("src", "sink", false);
+    await flushMicrotasks();
+    await router2.flushAndStop(500);
+    expect(delivered2).toEqual([]);
+    expect(router2.getRouteStatus("src", "sink")?.queuedEvents).toBe(0);
+  });
+
+  it("delivers immediately to fast sink A while slow sink B blocks for 5s", async () => {
+    const router = new ConnectorRouter();
+    const fastDelivered: string[] = [];
+    let slowStarted = false;
+    let slowTimer: ReturnType<typeof setTimeout> | undefined;
+
+    router.registerOutgoing(
+      "fast-a",
+      makeMockOutgoing(async (_sourceId, events) => {
+        for (const ev of events) {
+          fastDelivered.push(ev.event.sourceEventId);
+        }
+      }),
+    );
+    router.registerOutgoing(
+      "slow-b",
+      makeMockOutgoing(
+        () =>
+          new Promise<void>((resolve) => {
+            slowStarted = true;
+            slowTimer = setTimeout(resolve, 5_000);
+          }),
+      ),
+    );
+    router.configureRoutes([
+      { incomingId: "src", outgoingId: "fast-a", enabled: true },
+      { incomingId: "src", outgoingId: "slow-b", enabled: true },
+    ]);
+
+    try {
+      const startMs = Date.now();
+      router.dispatch("src", [
+        createSyntheticNormalizedIncomingEvent("src", { sourceEventId: "f1" }),
+        createSyntheticNormalizedIncomingEvent("src", { sourceEventId: "f2" }),
+      ]);
+
+      while (fastDelivered.length < 2 && Date.now() - startMs < 1_000) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      const elapsedMs = Date.now() - startMs;
+
+      expect(fastDelivered).toEqual(["f1", "f2"]);
+      expect(slowStarted).toBe(true);
+      expect(elapsedMs).toBeLessThan(200);
+      await router.flushAndStop(25);
+    } finally {
+      if (slowTimer !== undefined) {
+        clearTimeout(slowTimer);
+      }
+    }
+  });
+
+  it("skips a sibling onRouteChanged listener unsubscribed mid-notification", async () => {
+    const router = new ConnectorRouter();
+    const calls: string[] = [];
+    let unsub2: () => void = () => {};
+
+    const unsub1 = router.onRouteChanged(() => {
+      calls.push("L1");
+      unsub2();
+    });
+    unsub2 = router.onRouteChanged(() => {
+      calls.push("L2");
+    });
+
+    router.setRouteEnabled("src", "sink", true);
+    await Promise.resolve();
+
+    expect(calls).toEqual(["L1"]);
+    unsub1();
   });
 });

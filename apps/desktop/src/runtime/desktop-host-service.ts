@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import {
   ConnectorRouter,
   PluginLoader,
+  RouteConfigEntrySchema,
   deepMergeRecords,
   mergeConnectorConfigs,
   parseConnectorAppConfig,
@@ -14,6 +15,7 @@ import {
   type LoadedIncomingPluginDescriptor,
   type LoadedOutgoingPluginDescriptor,
   type OutgoingConnectorInstance,
+  type RouteConfigEntry,
 } from "@mnevie/connector-core";
 import type {
   ConnectorActionResult,
@@ -347,6 +349,63 @@ function loadMergedConnectorConfig(
   return mergeConnectorConfigs(baseConfig, userOverrides);
 }
 
+function loadPersistedRoutes(
+  routesFilePath: string,
+  onError?: (err: unknown) => void,
+): RouteConfigEntry[] {
+  if (!fs.existsSync(routesFilePath)) {
+    return [];
+  }
+  try {
+    const raw = JSON.parse(fs.readFileSync(routesFilePath, "utf8")) as unknown;
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+      throw new Error("Invalid routes.json: expected object");
+    }
+    const record = raw as Record<string, unknown>;
+    if (record["version"] !== 1 || !Array.isArray(record["routes"])) {
+      throw new Error("Invalid routes.json: expected version 1 and routes array");
+    }
+    const deduped = new Map<string, RouteConfigEntry>();
+    for (const item of record["routes"]) {
+      const parsed = RouteConfigEntrySchema.parse(item);
+      deduped.set(`${parsed.incomingId}=>${parsed.outgoingId}`, parsed);
+    }
+    return Array.from(deduped.values());
+  } catch (err) {
+    console.warn(`[routes] routes_override_load_failed: ${sanitizeErrorCode(err)}`);
+    onError?.(err);
+    return [];
+  }
+}
+
+function savePersistedRoutes(
+  routesFilePath: string,
+  routes: readonly RouteConfigEntry[],
+): void {
+  const deduped = new Map<string, RouteConfigEntry>();
+  for (const item of routes) {
+    const parsed = RouteConfigEntrySchema.parse(item);
+    deduped.set(`${parsed.incomingId}=>${parsed.outgoingId}`, parsed);
+  }
+  const payload = {
+    version: 1 as const,
+    routes: Array.from(deduped.values()),
+  };
+  const dir = path.dirname(routesFilePath);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const tmpPath = `${routesFilePath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+  try {
+    fs.writeFileSync(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+    fs.renameSync(tmpPath, routesFilePath);
+  } catch (err) {
+    fs.rmSync(tmpPath, { force: true });
+    throw err;
+  }
+}
+
 export async function startDesktopHostService(
   options: DesktopHostServiceOptions = {},
 ): Promise<DesktopHostServiceHandle> {
@@ -389,6 +448,7 @@ export async function startDesktopHostService(
   let lastError: string | null = null;
   let windowOpener = options.onOpenControlWindow;
   let shell: ConnectorShell | null = null;
+  let stopped = false;
 
   const incomingDescriptors: LoadedIncomingPluginDescriptor[] = [];
   const outgoingDescriptors: LoadedOutgoingPluginDescriptor[] = [];
@@ -470,6 +530,9 @@ export async function startDesktopHostService(
   });
 
   const emitState = (): void => {
+    if (stopped) {
+      return;
+    }
     const snapshot = getUiState();
     for (const listener of stateListeners) {
       try {
@@ -479,7 +542,7 @@ export async function startDesktopHostService(
       }
     }
 
-    if (shell) {
+    if (shell && !stopped) {
       const activeSnapshots = [
         ...snapshot.incoming.map((s) => s.snapshot).filter((s) => s !== null),
         ...snapshot.outgoing.map((s) => s.snapshot).filter((s) => s !== null),
@@ -495,11 +558,17 @@ export async function startDesktopHostService(
         (max, s) => Math.max(max, s.queueAgeSec ?? 0),
         0,
       );
-      void shell.setState({
-        status: aggregateStatus,
-        queuedEvents,
-        queueAgeSec,
-      });
+      void shell
+        .setState({
+          status: aggregateStatus,
+          queuedEvents,
+          queueAgeSec,
+        })
+        .catch((err) => {
+          if (!stopped) {
+            options.onError?.(err);
+          }
+        });
     }
   };
 
@@ -509,6 +578,13 @@ export async function startDesktopHostService(
     actionId: string,
     payload?: Record<string, unknown>,
   ): Promise<ConnectorActionResult> => {
+    if (stopped) {
+      return {
+        ok: false,
+        errorCode: "host_stopped",
+        errorMessage: "Messaging Connector host has stopped.",
+      };
+    }
     const instance =
       direction === "incoming"
         ? incomingInstances.get(connectorId)
@@ -523,14 +599,18 @@ export async function startDesktopHostService(
 
     try {
       const result = await instance.invokeAction(actionId, payload);
-      lastError = result.ok ? null : (result.errorCode ?? result.errorMessage ?? null);
-      emitState();
+      if (!stopped) {
+        lastError = result.ok ? null : (result.errorCode ?? result.errorMessage ?? null);
+        emitState();
+      }
       return result;
     } catch (err) {
       const code = sanitizeErrorCode(err);
-      lastError = code;
-      options.onError?.(err);
-      emitState();
+      if (!stopped) {
+        lastError = code;
+        options.onError?.(err);
+        emitState();
+      }
       return {
         ok: false,
         errorCode: code,
@@ -711,6 +791,9 @@ export async function startDesktopHostService(
       openExternalUrl: (url) => adapters.openExternalUrl(url),
       logger: createPluginLogger(connectorId, options.onError),
       onError: (err) => {
+        if (stopped) {
+          return;
+        }
         lastError = sanitizeErrorCode(err);
         options.onError?.(err);
         emitState();
@@ -719,8 +802,14 @@ export async function startDesktopHostService(
   };
 
   // Boot sequence (SPEC.md Gap 4):
-  // 1. Load & merge config
-  const config = loadMergedConnectorConfig(hostPaths.baseDir, options);
+  // 1. Load & merge config + persisted routes.json overrides
+  const routesFilePath = path.join(hostPaths.baseDir, "routes.json");
+  const baseConfig = loadMergedConnectorConfig(hostPaths.baseDir, options);
+  const persistedRoutes = loadPersistedRoutes(routesFilePath, options.onError);
+  const config =
+    persistedRoutes.length > 0
+      ? mergeConnectorConfigs(baseConfig, { routes: persistedRoutes })
+      : baseConfig;
 
   // 2. Run idempotent crash-safe legacy channel storage migration
   migrateLegacyChannelStorage(hostPaths.baseDir);
@@ -804,12 +893,22 @@ export async function startDesktopHostService(
 
   // 7. Wire ConnectorRouter
   router.configureRoutes(config.routes);
+  router.ensureRouteMatrix(
+    Array.from(incomingInstances.keys()),
+    Array.from(outgoingInstances.keys()),
+  );
   for (const [outgoingId, outgoingInstance] of outgoingInstances.entries()) {
     router.registerOutgoing(outgoingId, outgoingInstance);
   }
   for (const [incomingId, incomingInstance] of incomingInstances.entries()) {
     router.registerIncoming(incomingId, incomingInstance);
   }
+
+  const unsubRouter = router.onRouteChanged(() => {
+    if (!stopped) {
+      emitState();
+    }
+  });
 
   // 8. Start outgoing plugins before incoming plugins so no startup events are missed
   for (const [outgoingId, outgoingInstance] of Array.from(outgoingInstances.entries())) {
@@ -871,8 +970,6 @@ export async function startDesktopHostService(
     return instance.filters;
   };
 
-  let stopped = false;
-
   return {
     acquired: true,
     shell,
@@ -888,21 +985,33 @@ export async function startDesktopHostService(
     invokeAction,
     filters: {
       setMode: async (connectorId, mode) => {
+        if (stopped) {
+          return getUiState();
+        }
         await requireIncomingFilters(connectorId).setFilterMode(mode);
         emitState();
         return getUiState();
       },
       toggleExcluded: async (connectorId, externalId, excluded) => {
+        if (stopped) {
+          return getUiState();
+        }
         await requireIncomingFilters(connectorId).toggleChatExcluded(externalId, excluded);
         emitState();
         return getUiState();
       },
       toggleAttachments: async (connectorId, externalId, enabled) => {
+        if (stopped) {
+          return getUiState();
+        }
         await requireIncomingFilters(connectorId).toggleChatAttachments(externalId, enabled);
         emitState();
         return getUiState();
       },
       refreshChats: async (connectorId) => {
+        if (stopped) {
+          return getUiState();
+        }
         await requireIncomingFilters(connectorId).refreshChats();
         emitState();
         return getUiState();
@@ -910,27 +1019,52 @@ export async function startDesktopHostService(
     },
     routes: {
       setEnabled: async (incomingId, outgoingId, enabled) => {
+        if (stopped) {
+          return getUiState();
+        }
         router.setRouteEnabled(incomingId, outgoingId, enabled);
+        savePersistedRoutes(
+          routesFilePath,
+          router.getRoutes().map((r) => ({
+            incomingId: r.incomingId,
+            outgoingId: r.outgoingId,
+            enabled: r.enabled,
+          })),
+        );
         emitState();
         return getUiState();
       },
     },
     checkForUpdates: async () => {
+      if (stopped) {
+        return getUiState();
+      }
       try {
         await adapters.updater.checkForUpdates();
-        lastError = null;
+        if (!stopped) {
+          lastError = null;
+        }
       } catch (err) {
-        lastError = sanitizeErrorCode(err);
+        if (!stopped) {
+          lastError = sanitizeErrorCode(err);
+        }
       }
       emitState();
       return getUiState();
     },
     downloadAndInstallUpdate: async () => {
+      if (stopped) {
+        return getUiState();
+      }
       try {
         await adapters.updater.downloadAndInstall?.();
-        lastError = null;
+        if (!stopped) {
+          lastError = null;
+        }
       } catch (err) {
-        lastError = sanitizeErrorCode(err);
+        if (!stopped) {
+          lastError = sanitizeErrorCode(err);
+        }
       }
       emitState();
       return getUiState();
@@ -996,6 +1130,7 @@ export async function startDesktopHostService(
       }
       stopped = true;
       unsubUpdater();
+      unsubRouter();
       for (const unsub of pluginUnsubscribers.splice(0)) {
         try {
           unsub();

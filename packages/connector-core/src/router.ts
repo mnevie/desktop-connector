@@ -11,14 +11,18 @@ export const DEFAULT_ROUTE_MAX_QUEUE_SIZE = 1000;
 
 export interface ConnectorRouterOptions {
   maxQueueSize?: number;
+  routeMaxQueueSizes?: Record<string, number>;
   logger?: ConnectorPluginLogger;
   now?: () => Date;
 }
+
+export type RouteChangeListener = (routes: readonly RouteStatusView[]) => void;
 
 interface RouteState {
   incomingId: string;
   outgoingId: string;
   enabled: boolean;
+  maxQueueSize: number;
   queue: NormalizedIncomingEvent[][];
   queuedEvents: number;
   droppedEvents: number;
@@ -34,6 +38,13 @@ function makeRouteKey(incomingId: string, outgoingId: string): string {
   return `${incomingId}=>${outgoingId}`;
 }
 
+function assertPositiveInteger(value: number, label: string): number {
+  if (!Number.isInteger(value) || value < 1) {
+    throw new RangeError(`${label} must be a positive integer, got ${value}`);
+  }
+  return value;
+}
+
 function sanitizeErrorMessage(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err);
   const trimmed = raw.trim();
@@ -45,26 +56,41 @@ function sanitizeErrorMessage(err: unknown): string {
 
 export class ConnectorRouter {
   private readonly maxQueueSize: number;
+  private readonly routeMaxQueueSizes = new Map<string, number>();
   private readonly logger?: ConnectorPluginLogger;
   private readonly now: () => Date;
 
   private readonly incomingSubscriptions = new Map<string, () => void>();
   private readonly outgoingInstances = new Map<string, OutgoingConnectorInstance>();
   private readonly routes = new Map<string, RouteState>();
+  private readonly routeChangeListeners = new Set<RouteChangeListener>();
 
+  private notifyScheduled = false;
   private accepting = true;
   private hardStopped = false;
 
   constructor(options: ConnectorRouterOptions = {}) {
-    const maxQueueSize = options.maxQueueSize ?? DEFAULT_ROUTE_MAX_QUEUE_SIZE;
-    if (!Number.isInteger(maxQueueSize) || maxQueueSize < 1) {
-      throw new RangeError(
-        `ConnectorRouter maxQueueSize must be a positive integer, got ${maxQueueSize}`,
-      );
+    this.maxQueueSize = assertPositiveInteger(
+      options.maxQueueSize ?? DEFAULT_ROUTE_MAX_QUEUE_SIZE,
+      "ConnectorRouter maxQueueSize",
+    );
+    if (options.routeMaxQueueSizes) {
+      for (const [key, size] of Object.entries(options.routeMaxQueueSizes)) {
+        this.routeMaxQueueSizes.set(
+          key,
+          assertPositiveInteger(size, `ConnectorRouter routeMaxQueueSizes["${key}"]`),
+        );
+      }
     }
-    this.maxQueueSize = maxQueueSize;
     this.logger = options.logger;
     this.now = options.now ?? (() => new Date());
+  }
+
+  onRouteChanged(listener: RouteChangeListener): () => void {
+    this.routeChangeListeners.add(listener);
+    return () => {
+      this.routeChangeListeners.delete(listener);
+    };
   }
 
   registerIncoming(incomingId: string, instance: IncomingConnectorInstance): void {
@@ -111,34 +137,92 @@ export class ConnectorRouter {
     }
   }
 
-  setRouteEnabled(incomingId: string, outgoingId: string, enabled: boolean): void {
+  ensureRouteMatrix(
+    incomingIds: readonly string[],
+    outgoingIds: readonly string[],
+    defaultEnabled = false,
+  ): void {
+    let changed = false;
+    for (const incomingId of incomingIds) {
+      for (const outgoingId of outgoingIds) {
+        const key = makeRouteKey(incomingId, outgoingId);
+        if (this.routes.has(key)) {
+          continue;
+        }
+        this.routes.set(key, this.createRouteState(incomingId, outgoingId, defaultEnabled));
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.scheduleRouteChangeNotification();
+    }
+  }
+
+  setRouteMaxQueueSize(incomingId: string, outgoingId: string, maxQueueSize: number): void {
+    const validated = assertPositiveInteger(
+      maxQueueSize,
+      `ConnectorRouter route maxQueueSize (${incomingId}=>${outgoingId})`,
+    );
     const key = makeRouteKey(incomingId, outgoingId);
+    this.routeMaxQueueSizes.set(key, validated);
+    const existing = this.routes.get(key);
+    if (!existing) {
+      return;
+    }
+    if (existing.maxQueueSize === validated) {
+      return;
+    }
+    existing.maxQueueSize = validated;
+    if (existing.queuedEvents > validated) {
+      this.trimQueueToMaxSize(existing, validated);
+    }
+    this.scheduleRouteChangeNotification();
+  }
+
+  setRouteEnabled(
+    incomingId: string,
+    outgoingId: string,
+    enabled: boolean,
+    options?: { maxQueueSize?: number },
+  ): void {
+    const key = makeRouteKey(incomingId, outgoingId);
+    const requestedMaxQueue =
+      options?.maxQueueSize !== undefined
+        ? assertPositiveInteger(
+            options.maxQueueSize,
+            `ConnectorRouter route maxQueueSize (${incomingId}=>${outgoingId})`,
+          )
+        : undefined;
+    if (requestedMaxQueue !== undefined) {
+      this.routeMaxQueueSizes.set(key, requestedMaxQueue);
+    }
+
     const existing = this.routes.get(key);
     if (existing) {
+      let changed = existing.enabled !== enabled;
       existing.enabled = enabled;
+      if (requestedMaxQueue !== undefined && existing.maxQueueSize !== requestedMaxQueue) {
+        existing.maxQueueSize = requestedMaxQueue;
+        if (existing.queuedEvents > requestedMaxQueue) {
+          this.trimQueueToMaxSize(existing, requestedMaxQueue);
+        }
+        changed = true;
+      }
       if (!enabled && existing.queuedEvents > 0) {
         existing.queue.length = 0;
         existing.queuedEvents = 0;
+        changed = true;
       } else if (enabled && existing.queue.length > 0) {
         this.scheduleDrain(existing);
+      }
+      if (changed) {
+        this.scheduleRouteChangeNotification();
       }
       return;
     }
 
-    this.routes.set(key, {
-      incomingId,
-      outgoingId,
-      enabled,
-      queue: [],
-      queuedEvents: 0,
-      droppedEvents: 0,
-      deliveredEvents: 0,
-      failedDeliveries: 0,
-      lastError: null,
-      lastDeliveredAtIso: null,
-      draining: false,
-      drainPromise: null,
-    });
+    this.routes.set(key, this.createRouteState(incomingId, outgoingId, enabled, requestedMaxQueue));
+    this.scheduleRouteChangeNotification();
   }
 
   getRouteStatus(incomingId: string, outgoingId: string): RouteStatusView | null {
@@ -222,12 +306,14 @@ export class ConnectorRouter {
 
     this.hardStopped = true;
     if (timedOut) {
+      let droppedAny = false;
       for (const route of this.routes.values()) {
         if (route.queuedEvents > 0) {
           const dropped = route.queuedEvents;
           route.droppedEvents += dropped;
           route.queue.length = 0;
           route.queuedEvents = 0;
+          droppedAny = true;
           this.logger?.warn("route_flush_timeout_dropped", {
             incomingId: route.incomingId,
             outgoingId: route.outgoingId,
@@ -236,6 +322,64 @@ export class ConnectorRouter {
           });
         }
       }
+      if (droppedAny) {
+        this.scheduleRouteChangeNotification();
+      }
+    }
+  }
+
+  private createRouteState(
+    incomingId: string,
+    outgoingId: string,
+    enabled: boolean,
+    explicitMaxQueueSize?: number,
+  ): RouteState {
+    const key = makeRouteKey(incomingId, outgoingId);
+    const maxQueueSize =
+      explicitMaxQueueSize ?? this.routeMaxQueueSizes.get(key) ?? this.maxQueueSize;
+    return {
+      incomingId,
+      outgoingId,
+      enabled,
+      maxQueueSize,
+      queue: [],
+      queuedEvents: 0,
+      droppedEvents: 0,
+      deliveredEvents: 0,
+      failedDeliveries: 0,
+      lastError: null,
+      lastDeliveredAtIso: null,
+      draining: false,
+      drainPromise: null,
+    };
+  }
+
+  private trimQueueToMaxSize(route: RouteState, maxQueueSize: number): void {
+    let droppedCount = 0;
+    while (route.queuedEvents > maxQueueSize && route.queue.length > 0) {
+      const excess = route.queuedEvents - maxQueueSize;
+      const head = route.queue[0];
+      if (!head) {
+        break;
+      }
+      if (head.length <= excess) {
+        route.queue.shift();
+        route.queuedEvents -= head.length;
+        droppedCount += head.length;
+      } else {
+        head.splice(0, excess);
+        route.queuedEvents -= excess;
+        droppedCount += excess;
+      }
+    }
+    if (droppedCount > 0) {
+      route.droppedEvents += droppedCount;
+      this.logger?.warn("route_queue_overflow", {
+        incomingId: route.incomingId,
+        outgoingId: route.outgoingId,
+        droppedEvents: droppedCount,
+        maxQueueSize,
+      });
     }
   }
 
@@ -243,21 +387,22 @@ export class ConnectorRouter {
     route: RouteState,
     incomingEvents: readonly NormalizedIncomingEvent[],
   ): void {
+    const maxQueueSize = route.maxQueueSize;
     let batchToEnqueue = incomingEvents.slice();
     let droppedCount = 0;
 
-    if (batchToEnqueue.length > this.maxQueueSize) {
-      const overflowFromIncoming = batchToEnqueue.length - this.maxQueueSize;
+    if (batchToEnqueue.length > maxQueueSize) {
+      const overflowFromIncoming = batchToEnqueue.length - maxQueueSize;
       droppedCount += overflowFromIncoming + route.queuedEvents;
       route.queue.length = 0;
       route.queuedEvents = 0;
       batchToEnqueue = batchToEnqueue.slice(overflowFromIncoming);
     } else {
       while (
-        route.queuedEvents + batchToEnqueue.length > this.maxQueueSize &&
+        route.queuedEvents + batchToEnqueue.length > maxQueueSize &&
         route.queue.length > 0
       ) {
-        const excess = route.queuedEvents + batchToEnqueue.length - this.maxQueueSize;
+        const excess = route.queuedEvents + batchToEnqueue.length - maxQueueSize;
         const head = route.queue[0];
         if (!head) {
           break;
@@ -280,13 +425,17 @@ export class ConnectorRouter {
         incomingId: route.incomingId,
         outgoingId: route.outgoingId,
         droppedEvents: droppedCount,
-        maxQueueSize: this.maxQueueSize,
+        maxQueueSize,
       });
     }
 
     if (batchToEnqueue.length > 0) {
       route.queue.push(batchToEnqueue);
       route.queuedEvents += batchToEnqueue.length;
+    }
+
+    if (droppedCount > 0 || batchToEnqueue.length > 0) {
+      this.scheduleRouteChangeNotification();
     }
   }
 
@@ -330,6 +479,8 @@ export class ConnectorRouter {
               batchSize: batch.length,
               error: route.lastError,
             });
+          } finally {
+            this.scheduleRouteChangeNotification();
           }
         }
       } finally {
@@ -339,6 +490,32 @@ export class ConnectorRouter {
     })();
 
     route.drainPromise = drain;
+  }
+
+  private scheduleRouteChangeNotification(): void {
+    if (this.routeChangeListeners.size === 0 || this.notifyScheduled) {
+      return;
+    }
+    this.notifyScheduled = true;
+    queueMicrotask(() => {
+      this.notifyScheduled = false;
+      if (this.routeChangeListeners.size === 0) {
+        return;
+      }
+      const snapshot = this.getRoutes();
+      for (const listener of Array.from(this.routeChangeListeners)) {
+        if (!this.routeChangeListeners.has(listener)) {
+          continue;
+        }
+        try {
+          listener(snapshot);
+        } catch (err) {
+          this.logger?.warn("route_listener_failed", {
+            error: sanitizeErrorMessage(err),
+          });
+        }
+      }
+    });
   }
 
   private toRouteStatusView(route: RouteState): RouteStatusView {
