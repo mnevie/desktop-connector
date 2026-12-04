@@ -2230,4 +2230,698 @@ describe("DesktopHostService", () => {
       }
     }
   });
+
+  it("persists per-route enablement overrides in routes.json across restarts and recovers safely from corrupt JSON", async () => {
+    const dir = makeTempDir();
+    const connectorsConfig: ConnectorAppConfig = {
+      incoming: [
+        { id: "src-a", package: "@mnevie/fake-src-a", enabled: true, config: {} },
+        { id: "src-b", package: "@mnevie/fake-src-b", enabled: true, config: {} },
+      ],
+      outgoing: [
+        { id: "out-1", package: "@mnevie/fake-out-1", enabled: true, config: {} },
+        { id: "out-2", package: "@mnevie/fake-out-2", enabled: true, config: {} },
+      ],
+      routes: [
+        { incomingId: "src-a", outgoingId: "out-1", enabled: true },
+        // Omit (src-a, out-2), (src-b, out-1), (src-b, out-2) to verify ensureRouteMatrix defaults them to false
+      ],
+    };
+
+    const pluginOverrides = {
+      "@mnevie/fake-src-a": createFakeIncomingPlugin({ id: "src-a", displayName: "Source A" }),
+      "@mnevie/fake-src-b": createFakeIncomingPlugin({ id: "src-b", displayName: "Source B" }),
+      "@mnevie/fake-out-1": createFakeOutgoingPlugin({ id: "out-1", displayName: "Out 1" }),
+      "@mnevie/fake-out-2": createFakeOutgoingPlugin({ id: "out-2", displayName: "Out 2" }),
+    };
+
+    const host1 = await startDesktopHostService({
+      userDataDir: dir,
+      platformKind: "macos",
+      adapters: createTestHostAdapters(dir, "macos").adapters,
+      connectorsConfig,
+      secretStoreFactory: () => createInMemorySecretStore(),
+      pluginOverrides,
+    });
+
+    try {
+      const initialRoutes = host1.getUiState().routes;
+      expect(initialRoutes).toHaveLength(4);
+      expect(initialRoutes.find((r) => r.incomingId === "src-a" && r.outgoingId === "out-1")?.enabled).toBe(
+        true,
+      );
+      expect(initialRoutes.find((r) => r.incomingId === "src-b" && r.outgoingId === "out-2")?.enabled).toBe(
+        false,
+      );
+
+      await host1.routes.setEnabled("src-a", "out-1", false);
+      await host1.routes.setEnabled("src-b", "out-2", true);
+
+      const routesJsonPath = path.join(dir, "routes.json");
+      expect(fs.existsSync(routesJsonPath)).toBe(true);
+      const saved = JSON.parse(fs.readFileSync(routesJsonPath, "utf8")) as {
+        version: number;
+        routes: Array<{ incomingId: string; outgoingId: string; enabled: boolean }>;
+      };
+      expect(saved.version).toBe(1);
+      expect(saved.routes).toContainEqual({ incomingId: "src-a", outgoingId: "out-1", enabled: false });
+      expect(saved.routes).toContainEqual({ incomingId: "src-b", outgoingId: "out-2", enabled: true });
+    } finally {
+      await host1.stop();
+    }
+
+    // Restart on the same userDataDir and verify overrides survived
+    const host2 = await startDesktopHostService({
+      userDataDir: dir,
+      platformKind: "macos",
+      adapters: createTestHostAdapters(dir, "macos").adapters,
+      connectorsConfig,
+      secretStoreFactory: () => createInMemorySecretStore(),
+      pluginOverrides,
+    });
+
+    try {
+      const restored = host2.getUiState().routes;
+      expect(restored.find((r) => r.incomingId === "src-a" && r.outgoingId === "out-1")?.enabled).toBe(
+        false,
+      );
+      expect(restored.find((r) => r.incomingId === "src-b" && r.outgoingId === "out-2")?.enabled).toBe(
+        true,
+      );
+      expect(restored.find((r) => r.incomingId === "src-a" && r.outgoingId === "out-2")?.enabled).toBe(
+        false,
+      );
+    } finally {
+      await host2.stop();
+    }
+
+    // Corrupt routes.json and verify startup recovers safely to base connectorsConfig.routes
+    fs.writeFileSync(path.join(dir, "routes.json"), "{corrupt-json", "utf8");
+    const recoveredErrors: unknown[] = [];
+    const host3 = await startDesktopHostService({
+      userDataDir: dir,
+      platformKind: "macos",
+      adapters: createTestHostAdapters(dir, "macos").adapters,
+      connectorsConfig,
+      secretStoreFactory: () => createInMemorySecretStore(),
+      pluginOverrides,
+      onError: (err) => recoveredErrors.push(err),
+    });
+
+    try {
+      expect(recoveredErrors.length).toBeGreaterThanOrEqual(1);
+      const fallbackRoutes = host3.getUiState().routes;
+      expect(
+        fallbackRoutes.find((r) => r.incomingId === "src-a" && r.outgoingId === "out-1")?.enabled,
+      ).toBe(true);
+      expect(
+        fallbackRoutes.find((r) => r.incomingId === "src-b" && r.outgoingId === "out-2")?.enabled,
+      ).toBe(false);
+    } finally {
+      await host3.stop();
+    }
+  });
+
+  it("renders Overview Routing Matrix and Outgoing destination Routing card with status, queue/drop/fail telemetry, and toggle dispatch", async () => {
+    class MockClassList {
+      private readonly set = new Set<string>();
+      add(...tokens: string[]) {
+        for (const t of tokens) this.set.add(t);
+      }
+      remove(...tokens: string[]) {
+        for (const t of tokens) this.set.delete(t);
+      }
+      toggle(token: string, force?: boolean) {
+        if (force === undefined) {
+          if (this.set.has(token)) this.set.delete(token);
+          else this.set.add(token);
+        } else if (force) {
+          this.set.add(token);
+        } else {
+          this.set.delete(token);
+        }
+      }
+      contains(token: string) {
+        return this.set.has(token);
+      }
+    }
+
+    class MockElement {
+      readonly tagName: string;
+      id = "";
+      className = "";
+      readonly classList = new MockClassList();
+      readonly dataset: Record<string, string> = {};
+      readonly style: Record<string, string> = {};
+      readonly attributes = new Map<string, string>();
+      readonly children: MockNode[] = [];
+      readonly listeners = new Map<string, Array<(ev: unknown) => void>>();
+      textContent = "";
+      disabled = false;
+      htmlFor = "";
+      type = "";
+      value = "";
+      checked = false;
+      placeholder = "";
+      required = false;
+      min = "";
+      max = "";
+      alt = "";
+      src = "";
+
+      constructor(tagName: string) {
+        this.tagName = tagName.toLowerCase();
+      }
+      setAttribute(name: string, val: string) {
+        this.attributes.set(name, val);
+      }
+      append(...nodes: MockNode[]) {
+        this.children.push(...nodes);
+      }
+      appendChild(node: MockNode) {
+        this.children.push(node);
+        return node;
+      }
+      replaceChildren(...nodes: MockNode[]) {
+        this.children.length = 0;
+        for (const n of nodes) {
+          if (n instanceof MockDocumentFragment) this.children.push(...n.children);
+          else this.children.push(n);
+        }
+      }
+      addEventListener(type: string, fn: (ev: unknown) => void) {
+        const list = this.listeners.get(type) ?? [];
+        list.push(fn);
+        this.listeners.set(type, list);
+      }
+      dispatchEvent(type: string) {
+        for (const fn of this.listeners.get(type) ?? []) {
+          fn({ preventDefault: () => {} });
+        }
+      }
+      reportValidity() {
+        return true;
+      }
+      focus() {
+        mockDocument.activeElement = this;
+      }
+    }
+
+    class MockInputElement extends MockElement {
+      selectionStart: number | null = null;
+      selectionEnd: number | null = null;
+      constructor() {
+        super("input");
+      }
+      setSelectionRange(start: number, end: number) {
+        this.selectionStart = start;
+        this.selectionEnd = end;
+      }
+    }
+
+    class MockTextNode {
+      constructor(public textContent: string) {}
+    }
+
+    class MockDocumentFragment {
+      readonly children: MockNode[] = [];
+      append(...nodes: MockNode[]) {
+        this.children.push(...nodes);
+      }
+      appendChild(node: MockNode) {
+        this.children.push(node);
+        return node;
+      }
+    }
+
+    type MockNode = MockElement | MockTextNode | MockDocumentFragment;
+
+    const byId = new Map<string, MockElement>();
+    const brandTitle = new MockElement("div");
+    brandTitle.id = "brand-title";
+    const sidebarMeta = new MockElement("div");
+    sidebarMeta.id = "sidebar-meta";
+    const navList = new MockElement("nav");
+    navList.id = "nav-list";
+    const globalErr = new MockElement("div");
+    globalErr.id = "global-error-banner";
+    const viewHost = new MockElement("div");
+    viewHost.id = "view-host";
+    for (const el of [brandTitle, sidebarMeta, navList, globalErr, viewHost]) {
+      byId.set(el.id, el);
+    }
+
+    const collectAll = (root: MockNode, out: MockElement[] = []): MockElement[] => {
+      if (root instanceof MockElement || root instanceof MockDocumentFragment) {
+        for (const child of root.children) {
+          if (child instanceof MockElement) out.push(child);
+          collectAll(child, out);
+        }
+      }
+      return out;
+    };
+
+    const mockDocument = {
+      activeElement: null as MockElement | null,
+      createElement: (tag: string) =>
+        tag.toLowerCase() === "input" ? new MockInputElement() : new MockElement(tag),
+      createDocumentFragment: () => new MockDocumentFragment(),
+      createTextNode: (text: string) => new MockTextNode(text),
+      getElementById: (id: string) =>
+        byId.get(id) ?? collectAll(viewHost).find((el) => el.id === id) ?? null,
+      querySelectorAll: (selector: string) =>
+        selector === "[data-focus-key]"
+          ? [...collectAll(navList), ...collectAll(viewHost)].filter((el) =>
+              Boolean(el.dataset["focusKey"]),
+            )
+          : [],
+    };
+
+    const routeCalls: Array<{ incomingId: string; outgoingId: string; enabled: boolean }> = [];
+    let navListener: ((view: DesktopNavView) => void) | null = null;
+
+    let currentMockState: AppUiState = {
+      appName: "Messaging Connector",
+      appVersion: "0.1.0",
+      platform: "macos",
+      updaterStatus: { state: "idle" },
+      incoming: [
+        {
+          manifest: {
+            apiVersion: "1.0",
+            id: "src-1",
+            direction: "incoming",
+            displayName: "Source One",
+            subtitle: "First source",
+            platforms: ["macos"],
+            capabilities: {},
+            configSchema: { type: "object" },
+          },
+          enabled: true,
+          available: true,
+          unavailableReason: null,
+          snapshot: {
+            status: "connected",
+            statusLabel: "Connected",
+            uiView: { overviewCard: { metrics: [] }, sections: [] },
+          },
+        },
+        {
+          manifest: {
+            apiVersion: "1.0",
+            id: "src-2",
+            direction: "incoming",
+            displayName: "Source Two",
+            subtitle: "Second source",
+            platforms: ["macos"],
+            capabilities: {},
+            configSchema: { type: "object" },
+          },
+          enabled: true,
+          available: true,
+          unavailableReason: null,
+          snapshot: {
+            status: "connected",
+            statusLabel: "Connected",
+            uiView: { overviewCard: { metrics: [] }, sections: [] },
+          },
+        },
+      ],
+      outgoing: [
+        {
+          manifest: {
+            apiVersion: "1.0",
+            id: "out-1",
+            direction: "outgoing",
+            displayName: "Primary Sink",
+            subtitle: "Fast sink",
+            platforms: ["macos"],
+            capabilities: {},
+            configSchema: { type: "object" },
+          },
+          enabled: true,
+          available: true,
+          unavailableReason: null,
+          snapshot: {
+            status: "connected",
+            statusLabel: "Connected",
+            uiView: { overviewCard: { metrics: [] }, sections: [] },
+          },
+        },
+        {
+          manifest: {
+            apiVersion: "1.0",
+            id: "out-2",
+            direction: "outgoing",
+            displayName: "Secondary Sink",
+            subtitle: "Slow sink",
+            platforms: ["macos"],
+            capabilities: {},
+            configSchema: { type: "object" },
+          },
+          enabled: true,
+          available: true,
+          unavailableReason: null,
+          snapshot: {
+            status: "connected",
+            statusLabel: "Connected",
+            uiView: { overviewCard: { metrics: [] }, sections: [] },
+          },
+        },
+      ],
+      routes: [
+        {
+          incomingId: "src-1",
+          outgoingId: "out-1",
+          enabled: true,
+          queuedEvents: 0,
+          droppedEvents: 0,
+          deliveredEvents: 12,
+          failedDeliveries: 0,
+          lastError: null,
+          lastDeliveredAtIso: "2026-12-04T10:15:30.000Z",
+        },
+        {
+          incomingId: "src-1",
+          outgoingId: "out-2",
+          enabled: false,
+          queuedEvents: 0,
+          droppedEvents: 0,
+          deliveredEvents: 0,
+          failedDeliveries: 0,
+          lastError: null,
+          lastDeliveredAtIso: null,
+        },
+        {
+          incomingId: "src-2",
+          outgoingId: "out-2",
+          enabled: true,
+          queuedEvents: 4,
+          droppedEvents: 2,
+          deliveredEvents: 3,
+          failedDeliveries: 1,
+          lastError: "slow_sink_timeout",
+          lastDeliveredAtIso: "2026-12-04T10:14:00.000Z",
+        },
+      ],
+      lastError: null,
+    };
+
+    const mockBridge: MessagingConnectorBridge = {
+      getState: async () => currentMockState,
+      onStateChanged: () => () => {},
+      onNavigateView: (listener) => {
+        navListener = listener;
+        return () => {
+          navListener = null;
+        };
+      },
+      invokeAction: async () => ({ ok: true }),
+      filters: {
+        setMode: async () => currentMockState,
+        toggleExcluded: async () => currentMockState,
+        toggleAttachments: async () => currentMockState,
+        refreshChats: async () => currentMockState,
+      },
+      routes: {
+        setEnabled: async (incomingId, outgoingId, enabled) => {
+          routeCalls.push({ incomingId, outgoingId, enabled });
+          currentMockState = {
+            ...currentMockState,
+            routes: currentMockState.routes.map((r) =>
+              r.incomingId === incomingId && r.outgoingId === outgoingId
+                ? { ...r, enabled }
+                : r,
+            ),
+          };
+          return currentMockState;
+        },
+      },
+      checkForUpdates: async () => currentMockState,
+      downloadAndInstallUpdate: async () => currentMockState,
+      quitAndInstallUpdate: async () => {},
+      exportDiagnostics: async () => {
+        throw new Error("unused");
+      },
+    };
+
+    const g = globalThis as Record<string, unknown>;
+    const prevWindow = g["window"];
+    const prevDocument = g["document"];
+    const prevHtmlElement = g["HTMLElement"];
+    const prevHtmlInputElement = g["HTMLInputElement"];
+
+    try {
+      vi.resetModules();
+      g["HTMLElement"] = MockElement;
+      g["HTMLInputElement"] = MockInputElement;
+      g["document"] = mockDocument;
+      g["window"] = { messagingConnector: mockBridge };
+
+      const rendererModulePath = "../src/ui/renderer.js";
+      await import(rendererModulePath);
+      await new Promise((r) => setTimeout(r, 15));
+
+      const overviewEls = collectAll(viewHost);
+      const overviewTexts = overviewEls.map((el) => el.textContent);
+      expect(overviewTexts).toContain("Active");
+      expect(overviewTexts).toContain("Paused");
+      expect(overviewTexts).toContain("Degraded");
+      expect(overviewTexts).toContain("2 dropped · 1 failed");
+      expect(overviewTexts).toContain("slow_sink_timeout");
+      expect(overviewTexts).toContain("Last: 10:15:30 UTC");
+
+      const ovToggle = overviewEls.find(
+        (el) => el.dataset["focusKey"] === "route:src-1:out-1",
+      ) as MockInputElement;
+      expect(ovToggle).toBeDefined();
+      const ovRouteKeys = overviewEls
+        .map((el) => el.dataset["focusKey"])
+        .filter((k): k is string => Boolean(k?.startsWith("route:")));
+      expect(new Set(ovRouteKeys).size).toBe(ovRouteKeys.length);
+      ovToggle.focus();
+      expect(ovToggle.checked).toBe(true);
+      ovToggle.checked = false;
+      ovToggle.dispatchEvent("change");
+      await new Promise((r) => setTimeout(r, 15));
+      expect(routeCalls[0]).toEqual({ incomingId: "src-1", outgoingId: "out-1", enabled: false });
+      expect(mockDocument.activeElement?.dataset["focusKey"]).toBe("route:src-1:out-1");
+
+      // Navigate to Outgoing -> Secondary Sink (out-2) and verify per-destination Routing card
+      navListener!({ kind: "connector", direction: "outgoing", id: "out-2" });
+      await new Promise((r) => setTimeout(r, 15));
+
+      const destEls = collectAll(viewHost);
+      const destTexts = destEls.map((el) => el.textContent);
+      expect(destTexts).toContain("Routing");
+      expect(destTexts).toContain("Source One");
+      expect(destTexts).toContain("Source Two");
+      expect(destTexts).toContain("Degraded");
+      // Primary Sink (out-1) route should NOT appear in Secondary Sink (out-2) table
+      expect(
+        destEls.some((el) => el.dataset["focusKey"] === "dest-route:src-1:out-1"),
+      ).toBe(false);
+
+      const destFocusKeys = destEls
+        .map((el) => el.dataset["focusKey"])
+        .filter((k): k is string => Boolean(k));
+      expect(new Set(destFocusKeys).size).toBe(destFocusKeys.length);
+
+      const destToggle = destEls.find(
+        (el) => el.dataset["focusKey"] === "dest-route:src-1:out-2",
+      ) as MockInputElement;
+      expect(destToggle).toBeDefined();
+      destToggle.focus();
+      expect(destToggle.checked).toBe(false);
+      destToggle.checked = true;
+      destToggle.dispatchEvent("change");
+      await new Promise((r) => setTimeout(r, 15));
+      expect(routeCalls[1]).toEqual({ incomingId: "src-1", outgoingId: "out-2", enabled: true });
+      expect(mockDocument.activeElement?.dataset["focusKey"]).toBe("dest-route:src-1:out-2");
+    } finally {
+      g["window"] = prevWindow;
+      g["document"] = prevDocument;
+      g["HTMLElement"] = prevHtmlElement;
+      g["HTMLInputElement"] = prevHtmlInputElement;
+    }
+  });
+
+  it("handles concurrent routes.setEnabled calls without losing routes.json updates or leaving temp files", async () => {
+    const dir = makeTempDir();
+    const host = await startDesktopHostService({
+      userDataDir: dir,
+      platformKind: "macos",
+      adapters: createTestHostAdapters(dir, "macos").adapters,
+      connectorsConfig: {
+        incoming: [
+          { id: "in1", package: "@mnevie/fake-in1", enabled: true, config: {} },
+          { id: "in2", package: "@mnevie/fake-in2", enabled: true, config: {} },
+        ],
+        outgoing: [
+          { id: "out1", package: "@mnevie/fake-out1", enabled: true, config: {} },
+          { id: "out2", package: "@mnevie/fake-out2", enabled: true, config: {} },
+        ],
+        routes: [
+          { incomingId: "in1", outgoingId: "out1", enabled: true },
+          { incomingId: "in2", outgoingId: "out1", enabled: false },
+        ],
+      },
+      secretStoreFactory: () => createInMemorySecretStore(),
+      pluginOverrides: {
+        "@mnevie/fake-in1": createFakeIncomingPlugin({ id: "in1", displayName: "In 1" }),
+        "@mnevie/fake-in2": createFakeIncomingPlugin({ id: "in2", displayName: "In 2" }),
+        "@mnevie/fake-out1": createFakeOutgoingPlugin({ id: "out1", displayName: "Out 1" }),
+        "@mnevie/fake-out2": createFakeOutgoingPlugin({ id: "out2", displayName: "Out 2" }),
+      },
+    });
+
+    try {
+      await Promise.all([
+        host.routes.setEnabled("in1", "out1", false),
+        host.routes.setEnabled("in2", "out1", true),
+        host.routes.setEnabled("in1", "out2", true),
+        host.routes.setEnabled("in2", "out2", true),
+        host.routes.setEnabled("in2", "out2", false),
+      ]);
+
+      const leftoverTmp = fs.readdirSync(dir).filter((name) => name.includes(".tmp-"));
+      expect(leftoverTmp).toEqual([]);
+
+      const saved = JSON.parse(fs.readFileSync(path.join(dir, "routes.json"), "utf8")) as {
+        version: number;
+        routes: Array<{ incomingId: string; outgoingId: string; enabled: boolean }>;
+      };
+      const byKey = new Map(
+        saved.routes.map((r) => [`${r.incomingId}=>${r.outgoingId}`, r.enabled]),
+      );
+      expect(byKey.get("in1=>out1")).toBe(false);
+      expect(byKey.get("in2=>out1")).toBe(true);
+      expect(byKey.get("in1=>out2")).toBe(true);
+      expect(byKey.get("in2=>out2")).toBe(false);
+    } finally {
+      await host.stop();
+    }
+  });
+
+  it("ignores post-stop emitState, ctx.onError, in-flight invokeAction completion, and routes.setEnabled without throwing destroyed-tray errors", async () => {
+    const dir = makeTempDir();
+    const { adapters } = createTestHostAdapters(dir, "macos");
+    let trayDestroyed = false;
+    adapters.tray = {
+      setTooltip: () => {
+        if (trayDestroyed) {
+          throw new Error("Tray has been destroyed (setTooltip)");
+        }
+      },
+      setTitle: () => {
+        if (trayDestroyed) {
+          throw new Error("Tray has been destroyed (setTitle)");
+        }
+      },
+      setContextMenu: () => {
+        if (trayDestroyed) {
+          throw new Error("Tray has been destroyed (setContextMenu)");
+        }
+      },
+      onActivate: () => {},
+      getBounds: () => null,
+      destroy: () => {
+        trayDestroyed = true;
+      },
+    };
+
+    let releaseAction!: () => void;
+    const actionGate = new Promise<void>((resolve) => {
+      releaseAction = resolve;
+    });
+    let capturedOnError: ((err: unknown) => void) | null = null;
+
+    const host = await startDesktopHostService({
+      userDataDir: dir,
+      platformKind: "macos",
+      adapters,
+      connectorsConfig: {
+        incoming: [{ id: "late-in", package: "@mnevie/fake-late-in", enabled: true, config: {} }],
+        outgoing: [{ id: "late-out", package: "@mnevie/fake-late-out", enabled: true, config: {} }],
+        routes: [{ incomingId: "late-in", outgoingId: "late-out", enabled: true }],
+      },
+      secretStoreFactory: () => createInMemorySecretStore(),
+      pluginOverrides: {
+        "@mnevie/fake-late-in": {
+          manifest: {
+            apiVersion: "1.0",
+            id: "late-in",
+            direction: "incoming",
+            displayName: "Late In",
+            subtitle: "In",
+            platforms: ["macos"],
+            capabilities: {},
+            configSchema: { type: "object" },
+          },
+          async create(ctx: ConnectorPluginContext) {
+            capturedOnError = ctx.onError;
+            return {
+              async start() {},
+              async stop() {},
+              getSnapshot: () => ({
+                status: "connected",
+                statusLabel: "Connected",
+                uiView: { overviewCard: { metrics: [] }, sections: [] },
+              }),
+              onStateChanged: () => () => {},
+              onEvents: () => () => {},
+              async invokeAction() {
+                await actionGate;
+                return { ok: true };
+              },
+            };
+          },
+        },
+        "@mnevie/fake-late-out": createFakeOutgoingPlugin({ id: "late-out", displayName: "Late Out" }),
+      },
+    });
+
+    const unhandledRejections: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandledRejections.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+
+    const postStopStates: AppUiState[] = [];
+    let stoppedFlag = false;
+    const unsubState = host.onStateChanged((state) => {
+      if (stoppedFlag) {
+        postStopStates.push(state);
+      }
+    });
+
+    try {
+      const inFlightAction = host.invokeAction("incoming", "late-in", "slow_action");
+      await Promise.resolve();
+
+      stoppedFlag = true;
+      await host.stop();
+      expect(trayDestroyed).toBe(true);
+
+      // Resolve in-flight invokeAction, trigger ctx.onError, and attempt routes.setEnabled/invokeAction post-stop
+      releaseAction();
+      const lateActionResult = await inFlightAction;
+      expect(lateActionResult).toEqual({ ok: true });
+
+      capturedOnError!(new Error("late_plugin_error"));
+      await host.routes.setEnabled("late-in", "late-out", false);
+      const postStopInvoke = await host.invokeAction("incoming", "late-in", "slow_action");
+      expect(postStopInvoke).toMatchObject({ ok: false, errorCode: "host_stopped" });
+
+      await new Promise((r) => setTimeout(r, 25));
+
+      expect(postStopStates).toEqual([]);
+      expect(fs.existsSync(path.join(dir, "routes.json"))).toBe(false);
+      expect(unhandledRejections).toEqual([]);
+    } finally {
+      unsubState();
+      process.off("unhandledRejection", onUnhandled);
+      releaseAction();
+    }
+  });
 });

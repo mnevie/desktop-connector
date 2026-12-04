@@ -317,6 +317,53 @@
         letter-spacing: 0.03em;
         color: var(--muted);
       }
+      .route-sub {
+        font-size: 11px;
+        color: var(--muted);
+        margin-top: 2px;
+      }
+      .route-error {
+        color: var(--danger);
+        word-break: break-word;
+      }
+      .route-switch {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        cursor: pointer;
+      }
+      .route-switch input[type="checkbox"] {
+        appearance: none;
+        -webkit-appearance: none;
+        width: 34px;
+        height: 20px;
+        border-radius: 999px;
+        background: #cbd5e1;
+        border: 1px solid #94a3b8;
+        position: relative;
+        cursor: pointer;
+        transition: background 120ms ease, border-color 120ms ease;
+        margin: 0;
+        flex-shrink: 0;
+      }
+      .route-switch input[type="checkbox"]::after {
+        content: "";
+        position: absolute;
+        top: 2px;
+        left: 2px;
+        width: 14px;
+        height: 14px;
+        border-radius: 999px;
+        background: #ffffff;
+        transition: transform 120ms ease;
+      }
+      .route-switch input[type="checkbox"]:checked {
+        background: var(--primary);
+        border-color: var(--primary);
+      }
+      .route-switch input[type="checkbox"]:checked::after {
+        transform: translateX(14px);
+      }
       .chat-list {
         display: flex;
         flex-direction: column;

@@ -520,6 +520,149 @@ function renderOverviewCard(
   return card;
 }
 
+function getRouteStatusBadge(route: RouteStatusView): { status: string; label: string } {
+  if (!route.enabled) {
+    return { status: "paused", label: "Paused" };
+  }
+  if (route.lastError) {
+    return { status: "error", label: "Degraded" };
+  }
+  return { status: "ok", label: "Active" };
+}
+
+function formatShortRouteTimestamp(iso: string): string {
+  const parsed = Date.parse(iso);
+  if (!Number.isFinite(parsed)) {
+    return iso;
+  }
+  return `${new Date(parsed).toISOString().slice(11, 19)} UTC`;
+}
+
+function truncateRouteError(err: string, maxLen = 48): string {
+  return err.length <= maxLen ? err : `${err.slice(0, maxLen)}...`;
+}
+
+function renderRoutesTable(
+  routes: readonly RouteStatusView[],
+  state: AppUiState,
+  options: {
+    includeOutgoingColumn: boolean;
+    focusKeyPrefix: string;
+    emptyText?: string;
+  },
+): HTMLElement {
+  if (routes.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "sub";
+    empty.style.marginTop = "8px";
+    empty.textContent = options.emptyText ?? "No routes configured.";
+    return empty;
+  }
+
+  const nameMap = new Map<string, string>();
+  for (const s of state.incoming) nameMap.set(`incoming:${s.manifest.id}`, s.manifest.displayName);
+  for (const s of state.outgoing) nameMap.set(`outgoing:${s.manifest.id}`, s.manifest.displayName);
+
+  const table = document.createElement("table");
+  table.className = "ui-table";
+  const thead = document.createElement("thead");
+  const headRow = document.createElement("tr");
+  const columns = options.includeOutgoingColumn
+    ? ["Incoming", "Outgoing", "Status", "Queue", "Delivered", "Enabled"]
+    : ["Incoming", "Status", "Queue", "Delivered", "Enabled"];
+  for (const col of columns) {
+    const th = document.createElement("th");
+    th.textContent = col;
+    headRow.appendChild(th);
+  }
+  thead.appendChild(headRow);
+  table.appendChild(thead);
+
+  const tbody = document.createElement("tbody");
+  for (const route of routes) {
+    const tr = document.createElement("tr");
+    const inName = nameMap.get(`incoming:${route.incomingId}`) ?? route.incomingId;
+    const outName = nameMap.get(`outgoing:${route.outgoingId}`) ?? route.outgoingId;
+
+    const tdIn = document.createElement("td");
+    tdIn.textContent = inName;
+    tr.appendChild(tdIn);
+
+    if (options.includeOutgoingColumn) {
+      const tdOut = document.createElement("td");
+      tdOut.textContent = outName;
+      tr.appendChild(tdOut);
+    }
+
+    const tdStatus = document.createElement("td");
+    const badgeInfo = getRouteStatusBadge(route);
+    tdStatus.appendChild(createBadge(badgeInfo.status, badgeInfo.label));
+    tr.appendChild(tdStatus);
+
+    const tdQ = document.createElement("td");
+    const qMain = document.createElement("div");
+    qMain.textContent = String(route.queuedEvents);
+    tdQ.appendChild(qMain);
+    if (route.droppedEvents > 0 || route.failedDeliveries > 0) {
+      const qMeta = document.createElement("div");
+      qMeta.className = "route-sub";
+      const parts: string[] = [];
+      if (route.droppedEvents > 0) {
+        parts.push(`${route.droppedEvents} dropped`);
+      }
+      if (route.failedDeliveries > 0) {
+        parts.push(`${route.failedDeliveries} failed`);
+      }
+      qMeta.textContent = parts.join(" · ");
+      tdQ.appendChild(qMeta);
+    }
+    tr.appendChild(tdQ);
+
+    const tdDel = document.createElement("td");
+    const delMain = document.createElement("div");
+    delMain.textContent = String(route.deliveredEvents);
+    tdDel.appendChild(delMain);
+    if (route.lastError) {
+      const errMeta = document.createElement("div");
+      errMeta.className = "route-sub route-error";
+      errMeta.textContent = truncateRouteError(route.lastError);
+      tdDel.appendChild(errMeta);
+    } else if (route.lastDeliveredAtIso) {
+      const timeMeta = document.createElement("div");
+      timeMeta.className = "route-sub";
+      timeMeta.textContent = `Last: ${formatShortRouteTimestamp(route.lastDeliveredAtIso)}`;
+      tdDel.appendChild(timeMeta);
+    }
+    tr.appendChild(tdDel);
+
+    const tdToggle = document.createElement("td");
+    const label = document.createElement("label");
+    label.className = "route-switch";
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.setAttribute("role", "switch");
+    checkbox.setAttribute("aria-label", `Enable route from ${inName} to ${outName}`);
+    checkbox.checked = route.enabled;
+    checkbox.dataset["focusKey"] = `${options.focusKeyPrefix}:${route.incomingId}:${route.outgoingId}`;
+    checkbox.addEventListener("change", () => {
+      void bridge.routes
+        .setEnabled(route.incomingId, route.outgoingId, checkbox.checked)
+        .then(handleBridgeStateUpdate)
+        .catch(reportAsyncUiError);
+    });
+    const stateText = document.createElement("span");
+    stateText.className = "sub";
+    stateText.textContent = route.enabled ? "On" : "Off";
+    label.append(checkbox, stateText);
+    tdToggle.appendChild(label);
+    tr.appendChild(tdToggle);
+
+    tbody.appendChild(tr);
+  }
+  table.appendChild(tbody);
+  return table;
+}
+
 function renderRoutesSection(
   routes: readonly RouteStatusView[],
   state: AppUiState,
@@ -533,56 +676,37 @@ function renderRoutesSection(
   sub.className = "sub";
   sub.textContent = "Active message delivery paths from incoming sources to outgoing destinations.";
   card.append(h2, sub);
+  card.appendChild(
+    renderRoutesTable(routes, state, {
+      includeOutgoingColumn: true,
+      focusKeyPrefix: "route",
+    }),
+  );
+  return card;
+}
 
-  const nameMap = new Map<string, string>();
-  for (const s of state.incoming) nameMap.set(`incoming:${s.manifest.id}`, s.manifest.displayName);
-  for (const s of state.outgoing) nameMap.set(`outgoing:${s.manifest.id}`, s.manifest.displayName);
+function renderOutgoingRoutesCard(
+  state: AppUiState,
+  outgoingId: string,
+): HTMLElement {
+  const card = document.createElement("div");
+  card.className = "card";
 
-  const table = document.createElement("table");
-  table.className = "ui-table";
-  const thead = document.createElement("thead");
-  const headRow = document.createElement("tr");
-  for (const col of ["Incoming", "Outgoing", "Delivered", "Queued", "Enabled"]) {
-    const th = document.createElement("th");
-    th.textContent = col;
-    headRow.appendChild(th);
-  }
-  thead.appendChild(headRow);
-  table.appendChild(thead);
+  const h2 = document.createElement("h2");
+  h2.textContent = "Routing";
+  const sub = document.createElement("div");
+  sub.className = "sub";
+  sub.textContent = "Control which incoming sources deliver messages to this destination.";
+  card.append(h2, sub);
 
-  const tbody = document.createElement("tbody");
-  for (const route of routes) {
-    const tr = document.createElement("tr");
-    const tdIn = document.createElement("td");
-    tdIn.textContent = nameMap.get(`incoming:${route.incomingId}`) ?? route.incomingId;
-    const tdOut = document.createElement("td");
-    tdOut.textContent = nameMap.get(`outgoing:${route.outgoingId}`) ?? route.outgoingId;
-    const tdDel = document.createElement("td");
-    tdDel.textContent = String(route.deliveredEvents);
-    const tdQ = document.createElement("td");
-    tdQ.textContent = String(route.queuedEvents);
-    const tdToggle = document.createElement("td");
-
-    const label = document.createElement("label");
-    label.className = "row";
-    const checkbox = document.createElement("input");
-    checkbox.type = "checkbox";
-    checkbox.checked = route.enabled;
-    checkbox.dataset["focusKey"] = `route:${route.incomingId}:${route.outgoingId}`;
-    checkbox.addEventListener("change", () => {
-      void bridge.routes
-        .setEnabled(route.incomingId, route.outgoingId, checkbox.checked)
-        .then(handleBridgeStateUpdate)
-        .catch(reportAsyncUiError);
-    });
-    label.append(checkbox, document.createTextNode(route.enabled ? "Active" : "Paused"));
-    tdToggle.appendChild(label);
-
-    tr.append(tdIn, tdOut, tdDel, tdQ, tdToggle);
-    tbody.appendChild(tr);
-  }
-  table.appendChild(tbody);
-  card.appendChild(table);
+  const destRoutes = state.routes.filter((r) => r.outgoingId === outgoingId);
+  card.appendChild(
+    renderRoutesTable(destRoutes, state, {
+      includeOutgoingColumn: false,
+      focusKeyPrefix: "dest-route",
+      emptyText: "No incoming sources configured for this destination.",
+    }),
+  );
   return card;
 }
 
@@ -1087,6 +1211,10 @@ function renderConnectorDetailView(
       card.appendChild(renderUiBlock(direction, connectorId, section.id, index, block));
     });
     frag.appendChild(card);
+  }
+
+  if (direction === "outgoing") {
+    frag.appendChild(renderOutgoingRoutesCard(state, connectorId));
   }
 
   return frag;

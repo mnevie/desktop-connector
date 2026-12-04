@@ -7,8 +7,10 @@ import type {
   IncomingConnectorInstance,
   IncomingConnectorPlugin,
   NormalizedIncomingEvent,
+  OutgoingConnectorInstance,
+  OutgoingConnectorPlugin,
 } from "@mnevie/connector-core";
-import type { ConnectorSnapshot } from "@mnevie/connector-core/ui";
+import type { ConnectorSnapshot, RouteStatusView } from "@mnevie/connector-core/ui";
 import {
   createDirectoryAppPaths,
   createInMemorySecretStore,
@@ -692,6 +694,289 @@ describe("DesktopHostService + ConnectorRouter + MnevieOutgoing E2E", () => {
       for (const c of controllers) {
         c.dispose();
       }
+    }
+  });
+
+  it("isolates failing/slow second sink from @mnevie/outgoing-mnevie, enforces per-route enablement, and emits live route state updates", async () => {
+    const dir = makeTempDir();
+    const server = new InMemoryIngestionMockServer();
+    const installationId = "inst_e2e_multi_out_1";
+    const bearer = ["test", "e2e", "multi", "tok01"].join("_");
+
+    server.seedInstallation({
+      installationId,
+      provider: "sms",
+      captureEnabled: true,
+      generation: 1,
+      minClientVersion: "0.1.0",
+      revoked: false,
+      tenantDeleted: false,
+      filterMode: "opt_out",
+      excludedConversationIds: [],
+      attachmentsEnabledConversationIds: [],
+      status: "connected",
+    });
+    server.seedToken({
+      token: bearer,
+      installationId,
+      generation: 1,
+      scopes: [...INGESTION_SCOPES],
+    });
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.includes("storage.googleapis.com") || url.includes("/upload/")) {
+        return new Response("", { status: 200 });
+      }
+      return await server.handleRequest(new Request(input, init));
+    };
+
+    let releaseSlowGate!: () => void;
+    const slowGate = new Promise<void>((resolve) => {
+      releaseSlowGate = resolve;
+    });
+    let failFirstSlow = true;
+    const slowSinkDelivered: Array<{ sourceId: string; id: string }> = [];
+
+    const slowSinkPlugin: OutgoingConnectorPlugin = {
+      manifest: {
+        apiVersion: "1.0",
+        id: "slow-sink",
+        direction: "outgoing",
+        displayName: "Slow Sink",
+        subtitle: "Slow/failing secondary destination",
+        platforms: ["macos", "windows"],
+        capabilities: { diagnostics: true },
+        configSchema: { type: "object" },
+      },
+      async create(): Promise<OutgoingConnectorInstance> {
+        return {
+          async start() {},
+          async stop() {},
+          async ingest(sourceId, events) {
+            await slowGate;
+            if (failFirstSlow) {
+              failFirstSlow = false;
+              throw new Error("slow_sink_unavailable");
+            }
+            for (const ev of events) {
+              slowSinkDelivered.push({ sourceId, id: ev.event.sourceEventId });
+            }
+          },
+          getSnapshot: () => ({
+            status: "connected",
+            statusLabel: "Connected",
+            uiView: { overviewCard: { metrics: [] }, sections: [] },
+          }),
+          onStateChanged: () => () => {},
+          invokeAction: async () => ({ ok: false, errorCode: "unsupported_action" }),
+        };
+      },
+    };
+
+    const emitters = new Map<string, (events: readonly NormalizedIncomingEvent[]) => void>();
+    const config: ConnectorAppConfig = {
+      incoming: [
+        { id: "apple-messages", package: "@mnevie/test-am", enabled: true, config: {} },
+        { id: "whatsapp", package: "@mnevie/test-wa", enabled: true, config: {} },
+      ],
+      outgoing: [
+        {
+          id: "mnevie",
+          package: "@mnevie/outgoing-mnevie",
+          enabled: true,
+          config: {
+            baseUrl: "https://ingest.mnevie.test/v1",
+            personalToken: bearer,
+            fetchImpl: mockFetch,
+            policyPollIntervalMs: 60_000,
+            drainIntervalMs: 60_000,
+            heartbeatIntervalMs: 60_000,
+            commandPollIntervalMs: 60_000,
+          },
+        },
+        {
+          id: "slow-sink",
+          package: "@mnevie/test-slow-sink",
+          enabled: true,
+          config: {},
+        },
+      ],
+      routes: [
+        { incomingId: "apple-messages", outgoingId: "mnevie", enabled: true },
+        { incomingId: "apple-messages", outgoingId: "slow-sink", enabled: true },
+        { incomingId: "whatsapp", outgoingId: "mnevie", enabled: true },
+        { incomingId: "whatsapp", outgoingId: "slow-sink", enabled: true },
+      ],
+    };
+
+    const host = await startDesktopHostService({
+      userDataDir: dir,
+      platformKind: "macos",
+      adapters: createHostAdapters(dir),
+      connectorsConfig: config,
+      secretStoreFactory: () => createInMemorySecretStore(),
+      pluginOverrides: {
+        "@mnevie/test-am": createEmitterIncomingPlugin("apple-messages", "Apple Messages", emitters),
+        "@mnevie/test-wa": createEmitterIncomingPlugin("whatsapp", "WhatsApp", emitters),
+        "@mnevie/outgoing-mnevie": mnevieOutgoingPlugin,
+        "@mnevie/test-slow-sink": slowSinkPlugin,
+      },
+    });
+
+    const routeSnapshots: Array<readonly RouteStatusView[]> = [];
+    const unsubState = host.onStateChanged((state) => {
+      routeSnapshots.push(state.routes.map((r) => ({ ...r })));
+    });
+
+    try {
+      // Disable (whatsapp, slow-sink) while leaving (whatsapp, mnevie) and (apple-messages, slow-sink) enabled
+      await host.routes.setEnabled("whatsapp", "slow-sink", false);
+
+      const nowIso = "2026-12-04T09:00:00.000Z";
+      // First apple-messages event enters slow-sink and blocks on slowGate
+      emitters.get("apple-messages")!([
+        {
+          sourceId: "apple-messages",
+          receivedAtIso: nowIso,
+          event: {
+            sourceEventId: "am-slow-1",
+            kind: "message.created",
+            occurredAt: nowIso,
+            mode: "live",
+            conversation: { externalId: "c1", type: "direct" },
+            direction: "inbound",
+            sender: {
+              externalId: "+15550000201",
+              identifiers: [{ type: "phone_e164", value: "+15550000201" }],
+            },
+            message: { transport: "imessage", contentType: "text", text: "First" },
+          },
+        },
+      ]);
+      await new Promise((r) => setTimeout(r, 20));
+
+      // Second apple-messages event queues behind am-slow-1 on slow-sink, plus whatsapp event for mnevie only
+      emitters.get("apple-messages")!([
+        {
+          sourceId: "apple-messages",
+          receivedAtIso: nowIso,
+          event: {
+            sourceEventId: "am-slow-2",
+            kind: "message.created",
+            occurredAt: nowIso,
+            mode: "live",
+            conversation: { externalId: "c1", type: "direct" },
+            direction: "inbound",
+            sender: {
+              externalId: "+15550000201",
+              identifiers: [{ type: "phone_e164", value: "+15550000201" }],
+            },
+            message: { transport: "imessage", contentType: "text", text: "Second" },
+          },
+        },
+      ]);
+      emitters.get("whatsapp")!([
+        {
+          sourceId: "whatsapp",
+          receivedAtIso: nowIso,
+          event: {
+            sourceEventId: "wa-fast-1",
+            kind: "message.created",
+            occurredAt: nowIso,
+            mode: "live",
+            conversation: { externalId: "wa-c1", type: "direct" },
+            direction: "inbound",
+            sender: {
+              externalId: "+15550000202",
+              identifiers: [{ type: "phone_e164", value: "+15550000202" }],
+            },
+            message: { transport: "whatsapp", contentType: "text", text: "Fast WA" },
+          },
+        },
+      ]);
+
+      // mnevie receives all 3 events immediately with zero delay while slow-sink is still blocked!
+      await waitForCondition(() => {
+        const mnevieSlot = host.getUiState().outgoing.find((s) => s.manifest.id === "mnevie");
+        return (mnevieSlot?.snapshot?.queuedEvents ?? 0) === 3;
+      });
+
+      const midRoutes = host.getUiState().routes;
+      expect(
+        midRoutes.find((r) => r.incomingId === "apple-messages" && r.outgoingId === "mnevie"),
+      ).toMatchObject({
+        enabled: true,
+        queuedEvents: 0,
+        deliveredEvents: 2,
+        failedDeliveries: 0,
+        lastError: null,
+      });
+      expect(
+        midRoutes.find((r) => r.incomingId === "whatsapp" && r.outgoingId === "mnevie"),
+      ).toMatchObject({
+        enabled: true,
+        queuedEvents: 0,
+        deliveredEvents: 1,
+        failedDeliveries: 0,
+        lastError: null,
+      });
+      expect(
+        midRoutes.find((r) => r.incomingId === "apple-messages" && r.outgoingId === "slow-sink"),
+      ).toMatchObject({
+        enabled: true,
+        queuedEvents: 1,
+        deliveredEvents: 0,
+      });
+      expect(
+        midRoutes.find((r) => r.incomingId === "whatsapp" && r.outgoingId === "slow-sink"),
+      ).toMatchObject({
+        enabled: false,
+        queuedEvents: 0,
+        deliveredEvents: 0,
+      });
+
+      // Live onStateChanged emitted queuedEvents > 0 for slow-sink
+      expect(
+        routeSnapshots.some((snap) =>
+          snap.some(
+            (r) =>
+              r.incomingId === "apple-messages" &&
+              r.outgoingId === "slow-sink" &&
+              r.queuedEvents === 1,
+          ),
+        ),
+      ).toBe(true);
+
+      // Drain mnevie -> verify all 3 events reached mock server while slow-sink is still blocked
+      const drainRes = await host.invokeAction("outgoing", "mnevie", "drain_now");
+      expect(drainRes.ok).toBe(true);
+      expect(drainRes.data).toEqual({ drained: 3, quarantined: 0 });
+
+      // Release slow-sink: am-slow-1 fails (increments failedDeliveries), am-slow-2 succeeds (clears lastError)
+      releaseSlowGate();
+      await waitForCondition(() => {
+        const r = host
+          .getUiState()
+          .routes.find((x) => x.incomingId === "apple-messages" && x.outgoingId === "slow-sink");
+        return (r?.failedDeliveries ?? 0) === 1 && (r?.deliveredEvents ?? 0) === 1;
+      });
+
+      const finalSlowRoute = host
+        .getUiState()
+        .routes.find((r) => r.incomingId === "apple-messages" && r.outgoingId === "slow-sink");
+      expect(finalSlowRoute).toMatchObject({
+        enabled: true,
+        queuedEvents: 0,
+        deliveredEvents: 1,
+        failedDeliveries: 1,
+        lastError: null,
+      });
+      expect(slowSinkDelivered).toEqual([{ sourceId: "apple-messages", id: "am-slow-2" }]);
+    } finally {
+      unsubState();
+      releaseSlowGate();
+      await host.stop();
     }
   });
 });
