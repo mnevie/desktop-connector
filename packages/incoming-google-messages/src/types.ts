@@ -170,6 +170,7 @@ export interface GoogleMessagesIncomingConfig {
   maxAttachmentBytes?: number;
   workerShutdownTimeoutMs?: number;
   endpointBaseUrl?: string;
+  transportMode?: "web-window" | "utility-process";
   createWorkerTransport?: () => WorkerTransport;
   onQr?: (qr: string) => void;
   now?: () => number;

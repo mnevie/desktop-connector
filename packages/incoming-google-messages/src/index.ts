@@ -15,6 +15,7 @@ export * from "./worker/protocol.js";
 export * from "./worker/ipc-protocol.js";
 export * from "./worker/gmessages-worker.js";
 export * from "./worker/electron-worker-host.js";
+export * from "./worker/electron-web-transport.js";
 export * from "./mapper/gmessages-to-ingest.js";
 export * from "./media/local-attachments.js";
 export * from "./types.js";

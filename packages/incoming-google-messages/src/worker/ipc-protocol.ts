@@ -54,6 +54,10 @@ export type MainToWorkerMessage =
       requestId: string;
     }
   | {
+      type: "show_window";
+      requestId: string;
+    }
+  | {
       type: "stop";
       requestId: string;
       revoke?: boolean;

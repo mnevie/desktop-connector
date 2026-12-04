@@ -140,6 +140,20 @@ export function buildGoogleMessagesConnectorSnapshot(
       caption: "Open Google Messages on Android -> Profile/Menu -> Device pairing -> QR code scanner",
       ...(input.qrExpiresAtIso ? { expiresAtIso: input.qrExpiresAtIso } : {}),
     });
+  } else if (isPairingQr) {
+    pairingBlocks.push({
+      type: "banner",
+      tone: "info",
+      title: "Google Messages pairing window open",
+      body: "Complete pairing in the Google Messages window using QR code or Google Account sign-in.",
+      actions: [
+        {
+          actionId: "open_web_window",
+          label: "Open Google Messages Window",
+          variant: "primary",
+        },
+      ],
+    });
   }
 
   pairingBlocks.push({
@@ -220,6 +234,12 @@ export function buildGoogleMessagesConnectorSnapshot(
           label: "Pause Sync",
           variant: "secondary",
         },
+    {
+      actionId: "open_web_window",
+      label: "Open Google Messages Window",
+      variant: "secondary",
+      disabled: !isConnected,
+    },
     {
       actionId: "refresh_chats",
       label: "Refresh Chats",
