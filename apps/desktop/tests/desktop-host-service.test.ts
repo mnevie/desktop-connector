@@ -34,6 +34,7 @@ import {
   getPlatformInfo,
   type PlatformAdapters,
   type PlatformKind,
+  type SecretStore,
 } from "@mnevie/connector-kit/platform";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
@@ -45,6 +46,7 @@ import {
   DEFAULT_DESKTOP_UPDATE_FEED_URL,
   DESKTOP_CONNECTOR_APP_ID,
   DESKTOP_CONNECTOR_APP_NAME,
+  getDestinationConfigSecretKey,
   resolveConnectorsConfigPath,
   startDesktopHostService,
 } from "../src/runtime/desktop-host-service.js";
@@ -2922,6 +2924,1409 @@ describe("DesktopHostService", () => {
       unsubState();
       process.off("unhandledRejection", onUnhandled);
       releaseAction();
+    }
+  });
+
+  it("validates destinations.addDestination, rolls back connectors.user.json and SecretStore on hot-load failure, and validates IPC handlers", async () => {
+    const dir = makeTempDir();
+    const { adapters } = createTestHostAdapters(dir, "windows");
+    let failStart = true;
+    let stoppedOnRollback = false;
+
+    const secretStores = new Map<string, ReturnType<typeof createInMemorySecretStore>>();
+    const secretStoreFactory = (direction: string, id: string) => {
+      const key = `${direction}:${id}`;
+      let store = secretStores.get(key);
+      if (!store) {
+        store = createInMemorySecretStore();
+        secretStores.set(key, store);
+      }
+      return store;
+    };
+
+    const host = await startDesktopHostService({
+      userDataDir: dir,
+      platformKind: "windows",
+      adapters,
+      secretStoreFactory,
+      connectorsConfig: {
+        incoming: [{ id: "src-1", package: "@mnevie/fake-src-1", enabled: true, config: {} }],
+        outgoing: [
+          { id: "out-active", package: "@mnevie/fake-out-active", enabled: true, config: {} },
+          { id: "out-mac-only", package: "@mnevie/fake-out-mac", enabled: false, config: {} },
+          { id: "out-custom", package: "@mnevie/fake-out-custom", enabled: false, config: {} },
+        ],
+        routes: [{ incomingId: "src-1", outgoingId: "out-active", enabled: true }],
+      },
+      pluginOverrides: {
+        "@mnevie/fake-src-1": createFakeIncomingPlugin({ id: "src-1", displayName: "Source 1" }),
+        "@mnevie/fake-out-active": createFakeOutgoingPlugin({
+          id: "out-active",
+          displayName: "Active Sink",
+        }),
+        "@mnevie/fake-out-mac": {
+          ...createFakeOutgoingPlugin({
+            id: "out-mac-only",
+            displayName: "Mac Only Sink",
+          }),
+          manifest: {
+            ...createFakeOutgoingPlugin({
+              id: "out-mac-only",
+              displayName: "Mac Only Sink",
+            }).manifest,
+            platforms: ["macos"],
+          },
+        },
+        "@mnevie/fake-out-custom": {
+          manifest: {
+            apiVersion: "1.0",
+            id: "out-custom",
+            direction: "outgoing",
+            displayName: "Custom Sink",
+            subtitle: "Config-driven sink",
+            platforms: ["macos", "windows"],
+            capabilities: { diagnostics: true },
+            configSchema: {
+              type: "object",
+              properties: {
+                endpointUrl: { type: "string", title: "Endpoint URL" },
+                apiKey: { type: "password", title: "API Key" },
+              },
+              required: ["endpointUrl", "apiKey"],
+              additionalProperties: false,
+            },
+          },
+          async create() {
+            return {
+              async start() {
+                if (failStart) {
+                  throw new Error("destination_start_failed");
+                }
+              },
+              async stop() {
+                stoppedOnRollback = true;
+              },
+              async ingest() {},
+              getSnapshot: () => ({
+                status: "connected",
+                statusLabel: "Connected",
+                uiView: { overviewCard: { metrics: [] }, sections: [] },
+              }),
+              onStateChanged: () => () => {},
+              invokeAction: async () => ({ ok: false, errorCode: "unknown_action" }),
+              exportDiagnostics: async () =>
+                buildSanitizedDiagnosticsSnapshot({
+                  appId: "test-out-custom",
+                  clientVersion: "0.1.0",
+                  status: "connected",
+                  counters: {},
+                }),
+            };
+          },
+        },
+      },
+    });
+
+    // Override platforms for out-mac-only via pluginOverrides after checking? No, createFakeOutgoingPlugin sets macos+windows.
+    // Let's verify catalog + validation + rollback + IPC handlers cleanly:
+    try {
+      const catalog = await host.destinations.listCatalog();
+      expect(catalog.map((c) => c.id)).toEqual(["out-mac-only", "out-custom"]);
+
+      // Validation error: missing required API Key
+      const invalidRes = await host.destinations.addDestination({
+        id: "out-custom",
+        config: { endpointUrl: "https://sink.example.invalid" },
+      });
+      expect(invalidRes.ok).toBe(false);
+      expect(invalidRes.errorCode).toBe("invalid_destination_config");
+      expect(invalidRes.errorMessage).toContain("API Key");
+      expect(fs.existsSync(path.join(dir, "connectors.user.json"))).toBe(false);
+
+      // Already enabled destination rejected
+      const dupRes = await host.destinations.addDestination({ id: "out-active", config: {} });
+      expect(dupRes.ok).toBe(false);
+      expect(dupRes.errorCode).toBe("destination_already_enabled");
+
+      // Unknown destination rejected
+      const missingRes = await host.destinations.addDestination({ id: "nonexistent", config: {} });
+      expect(missingRes.ok).toBe(false);
+      expect(missingRes.errorCode).toBe("destination_not_found");
+
+      // Unavailable platform destination rejected
+      const unavailRes = await host.destinations.addDestination({ id: "out-mac-only", config: {} });
+      expect(unavailRes.ok).toBe(false);
+      expect(unavailRes.errorCode).toBe("destination_unavailable");
+
+      // Rollback when start() throws
+      const failRes = await host.destinations.addDestination({
+        id: "out-custom",
+        config: {
+          endpointUrl: "https://sink.example.invalid",
+          apiKey: "rollback-secret-123",
+        },
+      });
+      expect(failRes.ok).toBe(false);
+      expect(failRes.errorMessage).toContain("destination_start_failed");
+      expect(stoppedOnRollback).toBe(true);
+      expect(fs.existsSync(path.join(dir, "connectors.user.json"))).toBe(false);
+      expect(fs.existsSync(path.join(dir, "routes.json"))).toBe(false);
+      expect(await secretStores.get("outgoing:out-custom")?.getSecret("config:apiKey")).toBeNull();
+      expect((await host.destinations.listCatalog()).map((c) => c.id)).toContain("out-custom");
+
+      // Retry after start() recovers via IPC handlers
+      failStart = false;
+      const handlers = new Map<string, (event: unknown, ...args: unknown[]) => unknown>();
+      const fakeIpc: IpcMainLike = {
+        handle: (channel, listener) => {
+          handlers.set(channel, listener);
+        },
+        removeHandler: (channel) => {
+          handlers.delete(channel);
+        },
+      };
+      const disposeIpc = registerControlWindowIpcHandlers(host, fakeIpc);
+      try {
+        const ipcCatalog = (await handlers.get("mc:destinations:list-catalog")!({})) as Array<{
+          id: string;
+        }>;
+        expect(ipcCatalog.map((c) => c.id)).toEqual(["out-mac-only", "out-custom"]);
+
+        await expect(handlers.get("mc:destinations:add")!({}, "not-an-object")).rejects.toThrow(
+          /Invalid IPC argument "input"/,
+        );
+        await expect(handlers.get("mc:destinations:add")!({}, { id: "  " })).rejects.toThrow(
+          /Invalid IPC argument "id"/,
+        );
+        await expect(
+          handlers.get("mc:destinations:add")!({}, { id: "out-custom", config: ["bad"] }),
+        ).rejects.toThrow(/Invalid IPC argument "config"/);
+
+        const ipcAddRes = (await handlers.get("mc:destinations:add")!(
+          {},
+          {
+            id: "out-custom",
+            config: {
+              endpointUrl: "https://sink.example.invalid",
+              apiKey: "valid-secret-456",
+            },
+          },
+        )) as { ok: boolean };
+        expect(ipcAddRes.ok).toBe(true);
+        expect(await secretStores.get("outgoing:out-custom")?.getSecret("config:apiKey")).toBe(
+          "valid-secret-456",
+        );
+      } finally {
+        disposeIpc();
+      }
+    } finally {
+      await host.stop();
+    }
+  });
+
+  it("renders + Add destination catalog, empty state, masked password inputs, and navigates to newly added destination in renderer.ts", async () => {
+    class MockClassList {
+      private readonly set = new Set<string>();
+      add(...tokens: string[]) {
+        for (const t of tokens) this.set.add(t);
+      }
+      remove(...tokens: string[]) {
+        for (const t of tokens) this.set.delete(t);
+      }
+      toggle(token: string, force?: boolean) {
+        if (force === undefined) {
+          if (this.set.has(token)) this.set.delete(token);
+          else this.set.add(token);
+        } else if (force) {
+          this.set.add(token);
+        } else {
+          this.set.delete(token);
+        }
+      }
+      contains(token: string) {
+        return this.set.has(token);
+      }
+    }
+
+    class MockElement {
+      readonly tagName: string;
+      id = "";
+      className = "";
+      readonly classList = new MockClassList();
+      readonly dataset: Record<string, string> = {};
+      readonly style: Record<string, string> = {};
+      readonly attributes = new Map<string, string>();
+      readonly children: MockNode[] = [];
+      readonly listeners = new Map<string, Array<(ev: unknown) => void>>();
+      textContent = "";
+      disabled = false;
+      htmlFor = "";
+      type = "";
+      value = "";
+      checked = false;
+      placeholder = "";
+      required = false;
+      min = "";
+      max = "";
+      alt = "";
+      src = "";
+
+      constructor(tagName: string) {
+        this.tagName = tagName.toLowerCase();
+      }
+      setAttribute(name: string, val: string) {
+        this.attributes.set(name, val);
+      }
+      append(...nodes: MockNode[]) {
+        this.children.push(...nodes);
+      }
+      appendChild(node: MockNode) {
+        this.children.push(node);
+        return node;
+      }
+      replaceChildren(...nodes: MockNode[]) {
+        this.children.length = 0;
+        for (const n of nodes) {
+          if (n instanceof MockDocumentFragment) this.children.push(...n.children);
+          else this.children.push(n);
+        }
+      }
+      addEventListener(type: string, fn: (ev: unknown) => void) {
+        const list = this.listeners.get(type) ?? [];
+        list.push(fn);
+        this.listeners.set(type, list);
+      }
+      dispatchEvent(type: string) {
+        for (const fn of this.listeners.get(type) ?? []) {
+          fn({ preventDefault: () => {} });
+        }
+      }
+      reportValidity() {
+        return true;
+      }
+      focus() {
+        mockDocument.activeElement = this;
+      }
+    }
+
+    class MockInputElement extends MockElement {
+      selectionStart: number | null = null;
+      selectionEnd: number | null = null;
+      constructor() {
+        super("input");
+      }
+      setSelectionRange(start: number, end: number) {
+        this.selectionStart = start;
+        this.selectionEnd = end;
+      }
+    }
+
+    class MockTextNode {
+      constructor(public textContent: string) {}
+    }
+
+    class MockDocumentFragment {
+      readonly children: MockNode[] = [];
+      append(...nodes: MockNode[]) {
+        this.children.push(...nodes);
+      }
+      appendChild(node: MockNode) {
+        this.children.push(node);
+        return node;
+      }
+    }
+
+    type MockNode = MockElement | MockTextNode | MockDocumentFragment;
+
+    const byId = new Map<string, MockElement>();
+    const brandTitle = new MockElement("div");
+    brandTitle.id = "brand-title";
+    const sidebarMeta = new MockElement("div");
+    sidebarMeta.id = "sidebar-meta";
+    const navList = new MockElement("nav");
+    navList.id = "nav-list";
+    const globalErr = new MockElement("div");
+    globalErr.id = "global-error-banner";
+    const viewHost = new MockElement("div");
+    viewHost.id = "view-host";
+    for (const el of [brandTitle, sidebarMeta, navList, globalErr, viewHost]) {
+      byId.set(el.id, el);
+    }
+
+    const collectAll = (root: MockNode, out: MockElement[] = []): MockElement[] => {
+      if (root instanceof MockElement || root instanceof MockDocumentFragment) {
+        for (const child of root.children) {
+          if (child instanceof MockElement) out.push(child);
+          collectAll(child, out);
+        }
+      }
+      return out;
+    };
+
+    const mockDocument = {
+      activeElement: null as MockElement | null,
+      createElement: (tag: string) =>
+        tag.toLowerCase() === "input" ? new MockInputElement() : new MockElement(tag),
+      createDocumentFragment: () => new MockDocumentFragment(),
+      createTextNode: (text: string) => new MockTextNode(text),
+      getElementById: (id: string) =>
+        byId.get(id) ?? collectAll(viewHost).find((el) => el.id === id) ?? null,
+      querySelectorAll: (selector: string) =>
+        selector === "[data-focus-key]"
+          ? [...collectAll(navList), ...collectAll(viewHost)].filter((el) =>
+              Boolean(el.dataset["focusKey"]),
+            )
+          : [],
+    };
+
+    let catalogItems: Array<{
+      id: string;
+      package: string;
+      displayName: string;
+      subtitle: string;
+      platforms: readonly ["macos", "windows"];
+      available: boolean;
+      unavailableReason: string | null;
+      configSchema: Record<string, unknown>;
+      defaultConfig: Record<string, unknown>;
+      currentConfig: Record<string, unknown>;
+    }> = [];
+
+    let currentMockState: AppUiState = {
+      appName: "Messaging Connector",
+      appVersion: "0.1.0",
+      platform: "macos",
+      updaterStatus: { state: "idle" },
+      incoming: [],
+      outgoing: [
+        {
+          manifest: {
+            apiVersion: "1.0",
+            id: "mnevie",
+            direction: "outgoing",
+            displayName: "Mnevie",
+            subtitle: "Mnevie cloud",
+            platforms: ["macos", "windows"],
+            capabilities: {},
+            configSchema: { type: "object" },
+          },
+          enabled: true,
+          available: true,
+          unavailableReason: null,
+          snapshot: {
+            status: "connected",
+            statusLabel: "Connected",
+            uiView: { overviewCard: { metrics: [] }, sections: [] },
+          },
+        },
+      ],
+      routes: [],
+      lastError: null,
+    };
+
+    const addCalls: Array<{ id: string; config?: Record<string, unknown> }> = [];
+    let rejectNextAdd = true;
+
+    const mockBridge: MessagingConnectorBridge = {
+      getState: async () => currentMockState,
+      onStateChanged: () => () => {},
+      onNavigateView: () => () => {},
+      invokeAction: async () => ({ ok: true }),
+      filters: {
+        setMode: async () => currentMockState,
+        toggleExcluded: async () => currentMockState,
+        toggleAttachments: async () => currentMockState,
+        refreshChats: async () => currentMockState,
+      },
+      routes: {
+        setEnabled: async () => currentMockState,
+      },
+      destinations: {
+        listCatalog: async () => catalogItems,
+        addDestination: async (input) => {
+          addCalls.push(input);
+          if (rejectNextAdd) {
+            rejectNextAdd = false;
+            return {
+              ok: false,
+              state: currentMockState,
+              errorCode: "invalid_destination_config",
+              errorMessage: "Simulated validation rejection",
+            };
+          }
+          currentMockState = {
+            ...currentMockState,
+            outgoing: [
+              ...currentMockState.outgoing,
+              {
+                manifest: {
+                  apiVersion: "1.0",
+                  id: input.id,
+                  direction: "outgoing",
+                  displayName: "Muse",
+                  subtitle: "Muse memory sink",
+                  platforms: ["macos", "windows"],
+                  capabilities: {},
+                  configSchema: { type: "object" },
+                },
+                enabled: true,
+                available: true,
+                unavailableReason: null,
+                snapshot: {
+                  status: "connected",
+                  statusLabel: "Connected",
+                  uiView: {
+                    overviewCard: { metrics: [{ label: "Mode", value: "live" }] },
+                    sections: [],
+                  },
+                },
+              },
+            ],
+          };
+          catalogItems = [];
+          return { ok: true, state: currentMockState };
+        },
+      },
+      checkForUpdates: async () => currentMockState,
+      downloadAndInstallUpdate: async () => currentMockState,
+      quitAndInstallUpdate: async () => {},
+      exportDiagnostics: async () => {
+        throw new Error("unused");
+      },
+    };
+
+    const g = globalThis as Record<string, unknown>;
+    const prevWindow = g["window"];
+    const prevDocument = g["document"];
+    const prevHtmlElement = g["HTMLElement"];
+    const prevHtmlInputElement = g["HTMLInputElement"];
+
+    try {
+      vi.resetModules();
+      g["HTMLElement"] = MockElement;
+      g["HTMLInputElement"] = MockInputElement;
+      g["document"] = mockDocument;
+      g["window"] = { messagingConnector: mockBridge };
+
+      const rendererModulePath = "../src/ui/renderer.js";
+      await import(rendererModulePath);
+      await new Promise((r) => setTimeout(r, 15));
+
+      // Verify "+ Add destination" buttons exist in both sidebar and overview
+      const navAddBtn = collectAll(navList).find(
+        (el) => el.dataset["focusKey"] === "nav:add-destination",
+      );
+      expect(navAddBtn).toBeDefined();
+      const ovAddBtn = collectAll(viewHost).find(
+        (el) => el.dataset["focusKey"] === "ov:add-destination",
+      );
+      expect(ovAddBtn).toBeDefined();
+
+      // Open with empty catalog -> config-driven empty state
+      navAddBtn!.dispatchEvent("click");
+      await new Promise((r) => setTimeout(r, 15));
+      expect(collectAll(viewHost).map((el) => el.textContent)).toContain(
+        "No Additional Destinations Available",
+      );
+
+      // Populate catalog with a Muse template and click Refresh
+      catalogItems = [
+        {
+          id: "muse",
+          package: "@mnevie/outgoing-muse",
+          displayName: "Muse",
+          subtitle: "Muse memory sink",
+          platforms: ["macos", "windows"],
+          available: true,
+          unavailableReason: null,
+          configSchema: {
+            type: "object",
+            properties: {
+              endpointUrl: {
+                type: "string",
+                title: "Endpoint URL",
+                default: "https://muse.example.invalid/ingest",
+              },
+              apiKey: {
+                type: "password",
+                title: "API Key",
+              },
+              batchSize: {
+                type: "integer",
+                title: "Batch Size",
+                default: 25,
+                minimum: 1,
+              },
+            },
+            required: ["endpointUrl", "apiKey"],
+          },
+          defaultConfig: { endpointUrl: "https://muse.example.invalid/ingest", batchSize: 25 },
+          currentConfig: { endpointUrl: "https://muse.example.invalid/ingest", batchSize: 25 },
+        },
+      ];
+
+      const refreshBtn = collectAll(viewHost).find(
+        (el) => el.dataset["focusKey"] === "add-dest:refresh",
+      )!;
+      refreshBtn.dispatchEvent("click");
+      await new Promise((r) => setTimeout(r, 15));
+
+      const viewEls = collectAll(viewHost);
+      const apiKeyInput = viewEls.find(
+        (el) => el.dataset["focusKey"] === "form:add-destination:muse:apiKey",
+      ) as MockInputElement;
+      expect(apiKeyInput).toBeDefined();
+      expect(apiKeyInput.type).toBe("password");
+      expect(apiKeyInput.required).toBe(true);
+
+      apiKeyInput.value = "ui-secret-token";
+      apiKeyInput.dispatchEvent("input");
+
+      const batchInput = viewEls.find(
+        (el) => el.dataset["focusKey"] === "form:add-destination:muse:batchSize",
+      ) as MockInputElement;
+      expect(batchInput.type).toBe("number");
+      batchInput.value = "50";
+      batchInput.dispatchEvent("input");
+
+      const formEl = viewEls.find((el) => el.tagName === "form")!;
+      // First submit rejects -> shows error banner and preserves draft
+      formEl.dispatchEvent("submit");
+      await new Promise((r) => setTimeout(r, 15));
+      expect(collectAll(viewHost).map((el) => el.textContent)).toContain(
+        "Simulated validation rejection",
+      );
+
+      // Second submit succeeds -> navigates to outgoing:muse with highlight banner
+      const formEl2 = collectAll(viewHost).find((el) => el.tagName === "form")!;
+      formEl2.dispatchEvent("submit");
+      await new Promise((r) => setTimeout(r, 15));
+
+      expect(addCalls[1]).toEqual({
+        id: "muse",
+        config: {
+          endpointUrl: "https://muse.example.invalid/ingest",
+          apiKey: "ui-secret-token",
+          batchSize: 50,
+        },
+      });
+      const afterTexts = collectAll(viewHost).map((el) => el.textContent);
+      expect(afterTexts).toContain("Muse");
+      expect(afterTexts).toContain("Muse added and active.");
+    } finally {
+      g["window"] = prevWindow;
+      g["document"] = prevDocument;
+      g["HTMLElement"] = prevHtmlElement;
+      g["HTMLInputElement"] = prevHtmlInputElement;
+    }
+  });
+
+  it("handles format:password secrets, pre-existing config/secret rollback on create/registerSource/start failures, concurrent addDestination calls, and stopped host", async () => {
+    const dir = makeTempDir();
+    const { adapters } = createTestHostAdapters(dir, "macos");
+    const secretStores = new Map<string, SecretStore>();
+    const secretStoreFactory = (direction: string, id: string): SecretStore => {
+      const key = `${direction}:${id}`;
+      let store = secretStores.get(key);
+      if (!store) {
+        store = createInMemorySecretStore();
+        secretStores.set(key, store);
+      }
+      return store;
+    };
+
+    const priorUserConfig =
+      JSON.stringify({ incoming: [{ id: "src-1", config: { customFlag: true } }] }, null, 2) +
+      "\n";
+    const priorRoutes =
+      JSON.stringify(
+        { version: 1, routes: [{ incomingId: "src-1", outgoingId: "out-base", enabled: false }] },
+        null,
+        2,
+      ) + "\n";
+    fs.writeFileSync(path.join(dir, "connectors.user.json"), priorUserConfig);
+    fs.writeFileSync(path.join(dir, "routes.json"), priorRoutes);
+
+    const destAStore = secretStoreFactory("outgoing", "dest-a");
+    await destAStore.setSecret(getDestinationConfigSecretKey("apiKey"), "prior-secret-a");
+
+    let failMode: "none" | "create" | "registerSource" | "start" = "create";
+    let stopCountA = 0;
+    let startCountB = 0;
+    const seenConfigsA: Array<Record<string, unknown>> = [];
+
+    const makeCustomDest = (
+      id: string,
+      opts: {
+        onCreate?: (ctx: ConnectorPluginContext) => void;
+        shouldFailCreate?: () => boolean;
+        onRegisterSource?: () => Promise<void>;
+        onStart?: () => Promise<void>;
+        onStop?: () => Promise<void>;
+      },
+    ): OutgoingConnectorPlugin => ({
+      manifest: {
+        apiVersion: "1.0",
+        id,
+        direction: "outgoing",
+        displayName: `Dest ${id}`,
+        subtitle: "Custom sink",
+        platforms: ["macos", "windows"],
+        capabilities: { diagnostics: true, perSourceInstallations: true },
+        configSchema: {
+          type: "object",
+          properties: {
+            endpointUrl: { type: "string", title: "Endpoint URL" },
+            apiKey: { type: "password", title: "API Key" },
+            webhookSecret: { type: "string", format: "password", title: "Webhook Secret" },
+          },
+          required: ["endpointUrl", "apiKey", "webhookSecret"],
+          additionalProperties: false,
+        },
+      },
+      async create(ctx) {
+        opts.onCreate?.(ctx);
+        if (opts.shouldFailCreate?.()) {
+          throw new Error("dest_create_failed");
+        }
+        return {
+          async start() {
+            if (opts.onStart) await opts.onStart();
+          },
+          async stop() {
+            if (opts.onStop) await opts.onStop();
+          },
+          async registerSource() {
+            if (opts.onRegisterSource) await opts.onRegisterSource();
+          },
+          async ingest() {},
+          getSnapshot: () => ({
+            status: "connected",
+            statusLabel: "Connected",
+            uiView: { overviewCard: { metrics: [] }, sections: [] },
+          }),
+          onStateChanged: () => () => {},
+          invokeAction: async () => ({ ok: false, errorCode: "unknown_action" }),
+          exportDiagnostics: async () =>
+            buildSanitizedDiagnosticsSnapshot({
+              appId: `test-${id}`,
+              clientVersion: "0.1.0",
+              status: "connected",
+              counters: {},
+            }),
+        };
+      },
+    });
+
+    const connectorsConfig: ConnectorAppConfig = {
+      incoming: [{ id: "src-1", package: "@mnevie/fake-src-1", enabled: true, config: {} }],
+      outgoing: [
+        { id: "out-base", package: "@mnevie/fake-out-base", enabled: true, config: {} },
+        { id: "dest-a", package: "@mnevie/fake-dest-a", enabled: false, config: {} },
+        { id: "dest-b", package: "@mnevie/fake-dest-b", enabled: false, config: {} },
+      ],
+      routes: [],
+    };
+
+    const pluginOverrides = {
+      "@mnevie/fake-src-1": {
+        manifest: {
+          apiVersion: "1.0",
+          id: "src-1",
+          direction: "incoming",
+          displayName: "Src 1",
+          subtitle: "Src",
+          platforms: ["macos", "windows"],
+          capabilities: {},
+          configSchema: { type: "object" },
+        },
+        async create() {
+          return {
+            async start() {},
+            async stop() {},
+            getSnapshot: () => ({
+              status: "connected",
+              statusLabel: "Connected",
+              uiView: { overviewCard: { metrics: [] }, sections: [] },
+            }),
+            onStateChanged: () => () => {},
+            onEvents: () => () => {},
+            invokeAction: async () => ({ ok: false, errorCode: "unknown_action" }),
+          };
+        },
+      },
+      "@mnevie/fake-out-base": makeCustomDest("out-base", {}),
+      "@mnevie/fake-dest-a": makeCustomDest("dest-a", {
+        onCreate: (ctx) => seenConfigsA.push({ ...ctx.config }),
+        shouldFailCreate: () => failMode === "create",
+        onRegisterSource: async () => {
+          if (failMode === "registerSource") {
+            throw new Error("dest_register_source_failed");
+          }
+        },
+        onStart: async () => {
+          if (failMode === "start") {
+            throw new Error("dest_start_failed");
+          }
+        },
+        onStop: async () => {
+          stopCountA += 1;
+        },
+      }),
+      "@mnevie/fake-dest-b": makeCustomDest("dest-b", {
+        onStart: async () => {
+          await new Promise((r) => setTimeout(r, 25));
+          startCountB += 1;
+        },
+      }),
+    };
+
+    const host = await startDesktopHostService({
+      userDataDir: dir,
+      platformKind: "macos",
+      adapters,
+      connectorsConfig,
+      secretStoreFactory,
+      pluginOverrides,
+    });
+
+    try {
+      for (const mode of ["create", "registerSource", "start"] as const) {
+        failMode = mode;
+        const failRes = await host.destinations.addDestination({
+          id: "dest-a",
+          config: {
+            endpointUrl: "https://fail.example.invalid",
+            apiKey: "new-secret-a",
+            webhookSecret: "new-wh-secret",
+          },
+        });
+        expect(failRes.ok).toBe(false);
+        expect(fs.readFileSync(path.join(dir, "connectors.user.json"), "utf8")).toBe(priorUserConfig);
+        expect(fs.readFileSync(path.join(dir, "routes.json"), "utf8")).toBe(priorRoutes);
+        expect(await destAStore.getSecret(getDestinationConfigSecretKey("apiKey"))).toBe(
+          "prior-secret-a",
+        );
+        expect(await destAStore.getSecret(getDestinationConfigSecretKey("webhookSecret"))).toBeNull();
+        expect(host.getUiState().routes.some((r) => r.outgoingId === "dest-a")).toBe(false);
+      }
+      expect(stopCountA).toBe(2);
+
+      // Concurrent Promise.all on same ID + succeeding A vs concurrent B
+      failMode = "none";
+      const [resB1, resB2, resA] = await Promise.all([
+        host.destinations.addDestination({
+          id: "dest-b",
+          config: {
+            endpointUrl: "https://b1.example.invalid",
+            apiKey: "b1-key",
+            webhookSecret: "b1-wh",
+          },
+        }),
+        host.destinations.addDestination({
+          id: "dest-b",
+          config: {
+            endpointUrl: "https://b2.example.invalid",
+            apiKey: "b2-key",
+            webhookSecret: "b2-wh",
+          },
+        }),
+        host.destinations.addDestination({
+          id: "dest-a",
+          config: {
+            endpointUrl: "https://a.example.invalid",
+            apiKey: "a-key-final",
+            webhookSecret: "a-wh-final",
+          },
+        }),
+      ]);
+
+      expect(resB1.ok).toBe(true);
+      expect(resB2.ok).toBe(false);
+      expect(resB2.errorCode).toBe("destination_already_enabled");
+      expect(resA.ok).toBe(true);
+      expect(startCountB).toBe(1);
+
+      const userConfigRaw = fs.readFileSync(path.join(dir, "connectors.user.json"), "utf8");
+      expect(userConfigRaw).not.toContain("b1-key");
+      expect(userConfigRaw).not.toContain("b1-wh");
+      expect(userConfigRaw).not.toContain("b2-key");
+      expect(userConfigRaw).not.toContain("a-key-final");
+      expect(userConfigRaw).not.toContain("a-wh-final");
+      expect(await secretStores.get("outgoing:dest-b")?.getSecret("config:apiKey")).toBe("b1-key");
+      expect(await secretStores.get("outgoing:dest-b")?.getSecret("config:webhookSecret")).toBe(
+        "b1-wh",
+      );
+      expect(await destAStore.getSecret("config:webhookSecret")).toBe("a-wh-final");
+    } finally {
+      await host.stop();
+    }
+
+    const stoppedAdd = await host.destinations.addDestination({
+      id: "dest-a",
+      config: {
+        endpointUrl: "https://stopped.example.invalid",
+        apiKey: "stopped-key",
+        webhookSecret: "stopped-wh",
+      },
+    });
+    expect(stoppedAdd.ok).toBe(false);
+    expect(stoppedAdd.errorCode).toBe("host_stopped");
+
+    // Cold restart hydrates both type:password and format:password secrets
+    const { adapters: adapters2 } = createTestHostAdapters(dir, "macos");
+    const host2 = await startDesktopHostService({
+      userDataDir: dir,
+      platformKind: "macos",
+      adapters: adapters2,
+      connectorsConfig,
+      secretStoreFactory,
+      pluginOverrides,
+    });
+    try {
+      const lastSeen = seenConfigsA[seenConfigsA.length - 1];
+      expect(lastSeen).toMatchObject({
+        endpointUrl: "https://a.example.invalid",
+        apiKey: "a-key-final",
+        webhookSecret: "a-wh-final",
+      });
+    } finally {
+      await host2.stop();
+    }
+  });
+
+  it("rolls back connectors.user.json and SecretStore when host.stop() aborts an in-flight addDestination()", async () => {
+    const dir = makeTempDir();
+    const { adapters } = createTestHostAdapters(dir, "macos");
+    const secretStores = new Map<string, SecretStore>();
+    const secretStoreFactory = (direction: string, id: string): SecretStore => {
+      const key = `${direction}:${id}`;
+      let store = secretStores.get(key);
+      if (!store) {
+        store = createInMemorySecretStore();
+        secretStores.set(key, store);
+      }
+      return store;
+    };
+
+    let enteredStart!: () => void;
+    const enteredStartPromise = new Promise<void>((resolve) => {
+      enteredStart = resolve;
+    });
+    let releaseStart!: () => void;
+    const startGate = new Promise<void>((resolve) => {
+      releaseStart = resolve;
+    });
+
+    const host = await startDesktopHostService({
+      userDataDir: dir,
+      platformKind: "macos",
+      adapters,
+      secretStoreFactory,
+      connectorsConfig: {
+        incoming: [],
+        outgoing: [{ id: "inflight-dest", package: "@mnevie/fake-inflight", enabled: false, config: {} }],
+        routes: [],
+      },
+      pluginOverrides: {
+        "@mnevie/fake-inflight": {
+          manifest: {
+            apiVersion: "1.0",
+            id: "inflight-dest",
+            direction: "outgoing",
+            displayName: "Inflight Dest",
+            subtitle: "Inflight",
+            platforms: ["macos", "windows"],
+            capabilities: {},
+            configSchema: {
+              type: "object",
+              properties: {
+                endpointUrl: { type: "string" },
+                apiKey: { type: "password" },
+              },
+              required: ["endpointUrl", "apiKey"],
+            },
+          },
+          async create() {
+            return {
+              async start() {
+                enteredStart();
+                await startGate;
+              },
+              async stop() {},
+              async ingest() {},
+              getSnapshot: () => ({
+                status: "connected",
+                statusLabel: "Connected",
+                uiView: { overviewCard: { metrics: [] }, sections: [] },
+              }),
+              onStateChanged: () => () => {},
+              invokeAction: async () => ({ ok: false, errorCode: "unknown_action" }),
+            };
+          },
+        },
+      },
+    });
+
+    const addPromise = host.destinations.addDestination({
+      id: "inflight-dest",
+      config: {
+        endpointUrl: "https://inflight.example.invalid",
+        apiKey: "inflight-secret-1",
+      },
+    });
+    await enteredStartPromise;
+    const stopPromise = host.stop();
+    releaseStart();
+    const [addRes] = await Promise.all([addPromise, stopPromise]);
+
+    expect(addRes.ok).toBe(false);
+    expect(addRes.errorCode).toBe("host_stopped");
+    expect(fs.existsSync(path.join(dir, "connectors.user.json"))).toBe(false);
+    expect(await secretStores.get("outgoing:inflight-dest")?.getSecret("config:apiKey")).toBeNull();
+  });
+
+  it("preserves + Add destination typed drafts and focus across live onStateChanged ticks, disables submit in flight, blocks invalid submit, and escapes XSS strings", async () => {
+    class MockClassList {
+      private readonly set = new Set<string>();
+      add(...tokens: string[]) {
+        for (const t of tokens) this.set.add(t);
+      }
+      remove(...tokens: string[]) {
+        for (const t of tokens) this.set.delete(t);
+      }
+      toggle(token: string, force?: boolean) {
+        if (force === undefined) {
+          if (this.set.has(token)) this.set.delete(token);
+          else this.set.add(token);
+        } else if (force) {
+          this.set.add(token);
+        } else {
+          this.set.delete(token);
+        }
+      }
+      contains(token: string) {
+        return this.set.has(token);
+      }
+    }
+
+    let forceInvalidReportValidity = false;
+    class MockElement {
+      readonly tagName: string;
+      id = "";
+      className = "";
+      readonly classList = new MockClassList();
+      readonly dataset: Record<string, string> = {};
+      readonly style: Record<string, string> = {};
+      readonly attributes = new Map<string, string>();
+      readonly children: MockNode[] = [];
+      readonly listeners = new Map<string, Array<(ev: unknown) => void>>();
+      textContent = "";
+      disabled = false;
+      htmlFor = "";
+      type = "";
+      value = "";
+      checked = false;
+      placeholder = "";
+      required = false;
+      min = "";
+      max = "";
+      alt = "";
+      src = "";
+
+      constructor(tagName: string) {
+        this.tagName = tagName.toLowerCase();
+        Object.defineProperty(this, "innerHTML", {
+          set() {
+            throw new Error("innerHTML_forbidden");
+          },
+          get() {
+            return "";
+          },
+        });
+      }
+      setAttribute(name: string, val: string) {
+        this.attributes.set(name, val);
+      }
+      append(...nodes: MockNode[]) {
+        this.children.push(...nodes);
+      }
+      appendChild(node: MockNode) {
+        this.children.push(node);
+        return node;
+      }
+      replaceChildren(...nodes: MockNode[]) {
+        this.children.length = 0;
+        for (const n of nodes) {
+          if (n instanceof MockDocumentFragment) this.children.push(...n.children);
+          else this.children.push(n);
+        }
+      }
+      addEventListener(type: string, fn: (ev: unknown) => void) {
+        const list = this.listeners.get(type) ?? [];
+        list.push(fn);
+        this.listeners.set(type, list);
+      }
+      dispatchEvent(type: string) {
+        for (const fn of this.listeners.get(type) ?? []) {
+          fn({ preventDefault: () => {} });
+        }
+      }
+      reportValidity() {
+        return !forceInvalidReportValidity;
+      }
+      focus() {
+        mockDocument.activeElement = this;
+      }
+    }
+
+    class MockInputElement extends MockElement {
+      selectionStart: number | null = null;
+      selectionEnd: number | null = null;
+      constructor() {
+        super("input");
+      }
+      setSelectionRange(start: number, end: number) {
+        this.selectionStart = start;
+        this.selectionEnd = end;
+      }
+    }
+
+    class MockTextNode {
+      constructor(public textContent: string) {}
+    }
+
+    class MockDocumentFragment {
+      readonly children: MockNode[] = [];
+      append(...nodes: MockNode[]) {
+        this.children.push(...nodes);
+      }
+      appendChild(node: MockNode) {
+        this.children.push(node);
+        return node;
+      }
+    }
+
+    type MockNode = MockElement | MockTextNode | MockDocumentFragment;
+
+    const byId = new Map<string, MockElement>();
+    for (const [tag, id] of [
+      ["div", "brand-title"],
+      ["div", "sidebar-meta"],
+      ["nav", "nav-list"],
+      ["div", "global-error-banner"],
+      ["div", "view-host"],
+    ] as const) {
+      const el = new MockElement(tag);
+      el.id = id;
+      byId.set(id, el);
+    }
+    const navList = byId.get("nav-list")!;
+    const viewHost = byId.get("view-host")!;
+
+    const collectAll = (root: MockNode, out: MockElement[] = []): MockElement[] => {
+      if (root instanceof MockElement || root instanceof MockDocumentFragment) {
+        for (const child of root.children) {
+          if (child instanceof MockElement) out.push(child);
+          collectAll(child, out);
+        }
+      }
+      return out;
+    };
+
+    const mockDocument = {
+      activeElement: null as MockElement | null,
+      createElement: (tag: string) =>
+        tag.toLowerCase() === "input" ? new MockInputElement() : new MockElement(tag),
+      createDocumentFragment: () => new MockDocumentFragment(),
+      createTextNode: (text: string) => new MockTextNode(text),
+      getElementById: (id: string) =>
+        byId.get(id) ?? collectAll(viewHost).find((el) => el.id === id) ?? null,
+      querySelectorAll: (selector: string) =>
+        selector === "[data-focus-key]"
+          ? [...collectAll(navList), ...collectAll(viewHost)].filter((el) =>
+              Boolean(el.dataset["focusKey"]),
+            )
+          : [],
+    };
+
+    const xssTitle = '<script>window.__xss=1</script><img src=x onerror="alert(1)">';
+    const xssSubtitle = '<img src=x onerror=alert(2)>';
+    let stateListener: ((state: AppUiState) => void) | null = null;
+    const currentMockState: AppUiState = {
+      appName: "Messaging Connector",
+      appVersion: "0.1.0",
+      platform: "macos",
+      updaterStatus: { state: "idle" },
+      incoming: [],
+      outgoing: [],
+      routes: [],
+      lastError: null,
+    };
+
+    let releaseAdd!: () => void;
+    const addGate = new Promise<void>((resolve) => {
+      releaseAdd = resolve;
+    });
+    let addCallCount = 0;
+
+    const mockBridge = {
+      getState: async () => currentMockState,
+      onStateChanged: (fn: (state: AppUiState) => void) => {
+        stateListener = fn;
+        return () => {
+          stateListener = null;
+        };
+      },
+      onNavigateView: () => () => {},
+      invokeAction: async () => ({ ok: true }),
+      filters: {
+        setMode: async () => currentMockState,
+        toggleExcluded: async () => currentMockState,
+        toggleAttachments: async () => currentMockState,
+        refreshChats: async () => currentMockState,
+      },
+      routes: {
+        setEnabled: async () => currentMockState,
+      },
+      destinations: {
+        listCatalog: async () => [
+          {
+            id: "xss-sink",
+            package: "@mnevie/xss-sink",
+            displayName: xssTitle,
+            subtitle: xssSubtitle,
+            platforms: ["macos", "windows"] as const,
+            available: true,
+            unavailableReason: null,
+            configSchema: {
+              type: "object",
+              properties: {
+                endpointUrl: { type: "string", title: "Endpoint <script>alert(3)</script>" },
+                webhookSecret: { type: "string", format: "password", title: "Webhook Secret" },
+              },
+              required: ["endpointUrl", "webhookSecret"],
+            },
+            defaultConfig: {},
+            currentConfig: {},
+          },
+        ],
+        addDestination: async () => {
+          addCallCount += 1;
+          await addGate;
+          return {
+            ok: false,
+            state: currentMockState,
+            errorCode: "invalid_destination_config",
+            errorMessage: '<img src=x onerror=alert("err")> rejected',
+          };
+        },
+      },
+      checkForUpdates: async () => currentMockState,
+      downloadAndInstallUpdate: async () => currentMockState,
+      quitAndInstallUpdate: async () => {},
+      exportDiagnostics: async () => {
+        throw new Error("unused");
+      },
+    };
+
+    const g = globalThis as Record<string, unknown>;
+    const prevWindow = g["window"];
+    const prevDocument = g["document"];
+    const prevHtmlElement = g["HTMLElement"];
+    const prevHtmlInputElement = g["HTMLInputElement"];
+
+    try {
+      vi.resetModules();
+      g["HTMLElement"] = MockElement;
+      g["HTMLInputElement"] = MockInputElement;
+      g["document"] = mockDocument;
+      g["window"] = { messagingConnector: mockBridge };
+
+      const rendererModulePath = "../src/ui/renderer.js";
+      await import(rendererModulePath);
+      await new Promise((r) => setTimeout(r, 15));
+
+      collectAll(navList)
+        .find((el) => el.dataset["focusKey"] === "nav:add-destination")!
+        .dispatchEvent("click");
+      await new Promise((r) => setTimeout(r, 15));
+
+      const initialEls = collectAll(viewHost);
+      expect(initialEls.some((el) => el.tagName === "script" || el.tagName === "img")).toBe(false);
+      expect(initialEls.some((el) => el.textContent === xssTitle)).toBe(true);
+      expect(initialEls.some((el) => el.textContent === xssSubtitle)).toBe(true);
+
+      const urlInput = initialEls.find(
+        (el) => el.dataset["focusKey"] === "form:add-destination:xss-sink:endpointUrl",
+      ) as MockInputElement;
+      const pwInput = initialEls.find(
+        (el) => el.dataset["focusKey"] === "form:add-destination:xss-sink:webhookSecret",
+      ) as MockInputElement;
+      expect(pwInput.type).toBe("password");
+
+      urlInput.value = "https://typed.example.invalid";
+      urlInput.dispatchEvent("input");
+
+      pwInput.focus();
+      pwInput.value = "typed-secret-pw";
+      pwInput.setSelectionRange(4, 12);
+      pwInput.dispatchEvent("input");
+
+      // Fire live onStateChanged ticks mid-typing
+      stateListener!({ ...currentMockState, updaterStatus: { state: "checking" } });
+      stateListener!({ ...currentMockState, updaterStatus: { state: "idle" } });
+
+      const afterTickEls = collectAll(viewHost);
+      const urlAfter = afterTickEls.find(
+        (el) => el.dataset["focusKey"] === "form:add-destination:xss-sink:endpointUrl",
+      ) as MockInputElement;
+      const pwAfter = afterTickEls.find(
+        (el) => el.dataset["focusKey"] === "form:add-destination:xss-sink:webhookSecret",
+      ) as MockInputElement;
+      expect(urlAfter.value).toBe("https://typed.example.invalid");
+      expect(pwAfter.value).toBe("typed-secret-pw");
+      expect(mockDocument.activeElement).toBe(pwAfter);
+      expect(pwAfter.selectionStart).toBe(4);
+      expect(pwAfter.selectionEnd).toBe(12);
+
+      // Invalid form blocks submit
+      forceInvalidReportValidity = true;
+      afterTickEls.find((el) => el.tagName === "form")!.dispatchEvent("submit");
+      expect(addCallCount).toBe(0);
+
+      // Valid submit disables button across state updates while in-flight
+      forceInvalidReportValidity = false;
+      afterTickEls.find((el) => el.tagName === "form")!.dispatchEvent("submit");
+      expect(addCallCount).toBe(1);
+
+      stateListener!({ ...currentMockState });
+      const submitInFlight = collectAll(viewHost).find(
+        (el) => el.dataset["focusKey"] === "add-dest:submit:xss-sink",
+      )!;
+      expect(submitInFlight.disabled).toBe(true);
+      expect(submitInFlight.textContent).toBe("Adding…");
+
+      releaseAdd();
+      await new Promise((r) => setTimeout(r, 15));
+
+      const afterErrEls = collectAll(viewHost);
+      expect(afterErrEls.some((el) => el.textContent === '<img src=x onerror=alert("err")> rejected')).toBe(
+        true,
+      );
+      expect(
+        afterErrEls.find((el) => el.dataset["focusKey"] === "add-dest:submit:xss-sink")!.disabled,
+      ).toBe(false);
+      expect(
+        (
+          afterErrEls.find(
+            (el) => el.dataset["focusKey"] === "form:add-destination:xss-sink:webhookSecret",
+          ) as MockInputElement
+        ).value,
+      ).toBe("typed-secret-pw");
+    } finally {
+      g["window"] = prevWindow;
+      g["document"] = prevDocument;
+      g["HTMLElement"] = prevHtmlElement;
+      g["HTMLInputElement"] = prevHtmlInputElement;
+    }
+  });
+
+  it("cleans up newly created RouteState entries and rolls back instance/config/secrets when savePersistedRoutes() throws during addDestination()", async () => {
+    const dir = makeTempDir();
+    const { adapters } = createTestHostAdapters(dir, "macos");
+    const secretStores = new Map<string, SecretStore>();
+    const secretStoreFactory = (direction: string, id: string): SecretStore => {
+      const key = `${direction}:${id}`;
+      let store = secretStores.get(key);
+      if (!store) {
+        store = createInMemorySecretStore();
+        secretStores.set(key, store);
+      }
+      return store;
+    };
+
+    let destStopped = false;
+    const host = await startDesktopHostService({
+      userDataDir: dir,
+      platformKind: "macos",
+      adapters,
+      secretStoreFactory,
+      connectorsConfig: {
+        incoming: [{ id: "src-1", package: "@mnevie/fake-src-1", enabled: true, config: {} }],
+        outgoing: [
+          { id: "out-base", package: "@mnevie/fake-out-base", enabled: true, config: {} },
+          { id: "dest-routes-fail", package: "@mnevie/fake-dest-rf", enabled: false, config: {} },
+        ],
+        routes: [{ incomingId: "src-1", outgoingId: "out-base", enabled: true }],
+      },
+      pluginOverrides: {
+        "@mnevie/fake-src-1": createFakeIncomingPlugin({ id: "src-1", displayName: "Src 1" }),
+        "@mnevie/fake-out-base": createFakeOutgoingPlugin({ id: "out-base", displayName: "Base" }),
+        "@mnevie/fake-dest-rf": {
+          manifest: {
+            apiVersion: "1.0",
+            id: "dest-routes-fail",
+            direction: "outgoing",
+            displayName: "Routes Fail",
+            subtitle: "Sink",
+            platforms: ["macos", "windows"],
+            capabilities: {},
+            configSchema: {
+              type: "object",
+              properties: {
+                endpointUrl: { type: "string" },
+                apiKey: { type: "password" },
+              },
+              required: ["endpointUrl", "apiKey"],
+            },
+          },
+          async create() {
+            return {
+              async start() {
+                // Simulate routes.json becoming unwritable/a directory right before savePersistedRoutes()
+                fs.mkdirSync(path.join(dir, "routes.json"));
+              },
+              async stop() {
+                destStopped = true;
+              },
+              async ingest() {},
+              getSnapshot: () => ({
+                status: "connected",
+                statusLabel: "Connected",
+                uiView: { overviewCard: { metrics: [] }, sections: [] },
+              }),
+              onStateChanged: () => () => {},
+              invokeAction: async () => ({ ok: false, errorCode: "unknown_action" }),
+            };
+          },
+        },
+      },
+    });
+
+    try {
+      const res = await host.destinations.addDestination({
+        id: "dest-routes-fail",
+        config: {
+          endpointUrl: "https://rf.example.invalid",
+          apiKey: "rf-secret-1",
+        },
+      });
+      expect(res.ok).toBe(false);
+      expect(destStopped).toBe(true);
+      expect(fs.existsSync(path.join(dir, "connectors.user.json"))).toBe(false);
+      expect(
+        await secretStores.get("outgoing:dest-routes-fail")?.getSecret("config:apiKey"),
+      ).toBeNull();
+      expect(res.state.routes.some((r) => r.outgoingId === "dest-routes-fail")).toBe(false);
+      expect(host.getUiState().routes.some((r) => r.outgoingId === "dest-routes-fail")).toBe(
+        false,
+      );
+      expect(host.getUiState().outgoing.find((s) => s.manifest.id === "dest-routes-fail")?.available).toBe(
+        false,
+      );
+    } finally {
+      await host.stop();
     }
   });
 });

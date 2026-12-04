@@ -768,4 +768,15 @@ describe("ConnectorRouter", () => {
     expect(calls).toEqual(["L1"]);
     unsub1();
   });
+
+  it("removes routes via removeRoute() and clears buffered events", async () => {
+    const router = new ConnectorRouter();
+    router.ensureRouteMatrix(["src-1"], ["out-1", "out-2"], true);
+    expect(router.getRoutes()).toHaveLength(2);
+
+    expect(router.removeRoute("src-1", "out-2")).toBe(true);
+    expect(router.removeRoute("src-1", "out-2")).toBe(false);
+    expect(router.getRoutes().map((r) => r.outgoingId)).toEqual(["out-1"]);
+    expect(router.getRouteStatus("src-1", "out-2")).toBeNull();
+  });
 });

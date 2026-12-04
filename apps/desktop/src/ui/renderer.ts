@@ -12,6 +12,7 @@ import type {
   AppUiState,
   ConnectorSlotState,
   DesktopNavView,
+  DestinationCatalogItem,
   MessagingConnectorBridge,
 } from "./ipc-types.js";
 
@@ -47,6 +48,12 @@ let selectedDiagScope = "all";
 let lastDiagFilePath = "";
 let lastDiagJson = "";
 let uiTransientError: string | null = null;
+let destinationCatalog: readonly DestinationCatalogItem[] | null = null;
+let destinationCatalogLoading = false;
+let destinationCatalogError: string | null = null;
+let selectedCatalogDestinationId: string | null = null;
+let addDestinationSubmitting = false;
+let addDestinationError: string | null = null;
 
 function reportAsyncUiError(err: unknown): void {
   uiTransientError = err instanceof Error ? err.message : String(err);
@@ -129,6 +136,9 @@ function isSameNavView(a: DesktopNavView, b: DesktopNavView): boolean {
   if (a.kind === "diagnostics" && b.kind === "diagnostics") {
     return true;
   }
+  if (a.kind === "add-destination" && b.kind === "add-destination") {
+    return true;
+  }
   if (a.kind === "filters" && b.kind === "filters") {
     return a.id === b.id;
   }
@@ -139,9 +149,44 @@ function isSameNavView(a: DesktopNavView, b: DesktopNavView): boolean {
 }
 
 function navigateTo(view: DesktopNavView): void {
+  if (view.kind === "add-destination") {
+    void openAddDestinationView();
+    return;
+  }
   activeView = view;
   pendingConfirm = null;
   uiTransientError = null;
+  if (currentState) {
+    render(currentState);
+  }
+}
+
+async function openAddDestinationView(): Promise<void> {
+  activeView = { kind: "add-destination" };
+  pendingConfirm = null;
+  uiTransientError = null;
+  addDestinationError = null;
+  destinationCatalogError = null;
+  destinationCatalogLoading = true;
+  if (currentState) {
+    render(currentState);
+  }
+
+  try {
+    const listCatalog = bridge.destinations?.listCatalog;
+    const catalog = typeof listCatalog === "function" ? await listCatalog() : [];
+    destinationCatalog = catalog;
+    destinationCatalogLoading = false;
+    const stillExists = catalog.some((item) => item.id === selectedCatalogDestinationId);
+    if (!stillExists) {
+      const preferred = catalog.find((item) => item.available) ?? catalog[0] ?? null;
+      selectedCatalogDestinationId = preferred ? preferred.id : null;
+    }
+  } catch (err) {
+    destinationCatalogLoading = false;
+    destinationCatalogError = err instanceof Error ? err.message : String(err);
+  }
+
   if (currentState) {
     render(currentState);
   }
@@ -326,8 +371,9 @@ function renderSidebar(state: AppUiState): void {
     heading: string,
     direction: ConnectorDirection,
     slots: readonly ConnectorSlotState[],
+    alwaysShowHeading = false,
   ): void => {
-    if (slots.length === 0) {
+    if (slots.length === 0 && !alwaysShowHeading) {
       return;
     }
     const label = document.createElement("div");
@@ -394,7 +440,20 @@ function renderSidebar(state: AppUiState): void {
   };
 
   appendConnectorGroup("Incoming", "incoming", state.incoming);
-  appendConnectorGroup("Outgoing", "outgoing", state.outgoing);
+  appendConnectorGroup("Outgoing", "outgoing", state.outgoing, true);
+
+  const addDestBtn = document.createElement("button");
+  addDestBtn.type = "button";
+  addDestBtn.className = "nav-item nav-add-btn";
+  addDestBtn.dataset["focusKey"] = "nav:add-destination";
+  if (isSameNavView(activeView, { kind: "add-destination" })) {
+    addDestBtn.classList.add("active");
+  }
+  addDestBtn.textContent = "+ Add destination";
+  addDestBtn.addEventListener("click", () => {
+    void openAddDestinationView();
+  });
+  fragment.appendChild(addDestBtn);
 
   const appLabel = document.createElement("div");
   appLabel.className = "nav-section-label";
@@ -738,10 +797,21 @@ function renderOverviewView(state: AppUiState): DocumentFragment {
   }
   frag.appendChild(inGrid);
 
+  const outHeaderRow = document.createElement("div");
+  outHeaderRow.className = "section-header-row";
   const outHeading = document.createElement("div");
   outHeading.className = "section-heading";
   outHeading.textContent = "Outgoing";
-  frag.appendChild(outHeading);
+  const ovAddDestBtn = document.createElement("button");
+  ovAddDestBtn.type = "button";
+  ovAddDestBtn.className = "btn";
+  ovAddDestBtn.textContent = "+ Add destination";
+  ovAddDestBtn.dataset["focusKey"] = "ov:add-destination";
+  ovAddDestBtn.addEventListener("click", () => {
+    void openAddDestinationView();
+  });
+  outHeaderRow.append(outHeading, ovAddDestBtn);
+  frag.appendChild(outHeaderRow);
 
   const outGrid = document.createElement("div");
   outGrid.className = "cards-2col";
@@ -1595,6 +1665,457 @@ function renderDiagnosticsView(state: AppUiState): DocumentFragment {
   return frag;
 }
 
+function isPlainObjectRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function extractFormFieldsFromConfigSchema(item: DestinationCatalogItem): {
+  fields: UiFormField[];
+  hasSecretFields: boolean;
+} {
+  const schema = item.configSchema;
+  const props = isPlainObjectRecord(schema["properties"]) ? schema["properties"] : null;
+  if (!props) {
+    return { fields: [], hasSecretFields: false };
+  }
+
+  const requiredSet = new Set<string>();
+  if (Array.isArray(schema["required"])) {
+    for (const req of schema["required"]) {
+      if (typeof req === "string" && req.trim()) {
+        requiredSet.add(req);
+      }
+    }
+  }
+
+  const fields: UiFormField[] = [];
+  let hasSecretFields = false;
+
+  for (const [name, rawProp] of Object.entries(props)) {
+    const prop = isPlainObjectRecord(rawProp) ? rawProp : {};
+    const isSecret =
+      prop["type"] === "password" ||
+      prop["format"] === "password" ||
+      prop["secret"] === true ||
+      prop["x-secret"] === true;
+    if (isSecret) {
+      hasSecretFields = true;
+    }
+
+    const label =
+      typeof prop["title"] === "string" && prop["title"].trim() ? prop["title"].trim() : name;
+    const required = requiredSet.has(name) || prop["required"] === true;
+    const placeholder =
+      typeof prop["placeholder"] === "string"
+        ? prop["placeholder"]
+        : typeof prop["description"] === "string"
+          ? prop["description"]
+          : undefined;
+
+    let type: UiFormField["type"] = "text";
+    let options: Array<{ label: string; value: string }> | undefined;
+    let min: number | undefined;
+    let max: number | undefined;
+
+    if (isSecret) {
+      type = "password";
+    } else if (prop["type"] === "boolean") {
+      type = "checkbox";
+    } else if (prop["type"] === "number" || prop["type"] === "integer") {
+      type = "number";
+      if (typeof prop["minimum"] === "number") {
+        min = prop["minimum"];
+      }
+      if (typeof prop["maximum"] === "number") {
+        max = prop["maximum"];
+      }
+    } else if (prop["type"] === "string" && Array.isArray(prop["enum"])) {
+      type = "select";
+      options = prop["enum"].map((val) => ({
+        label: String(val),
+        value: String(val),
+      }));
+    }
+
+    let initialValue: string | number | boolean | undefined;
+    if (!isSecret) {
+      const candidate =
+        item.currentConfig[name] ?? item.defaultConfig[name] ?? prop["default"];
+      if (
+        typeof candidate === "string" ||
+        typeof candidate === "number" ||
+        typeof candidate === "boolean"
+      ) {
+        initialValue = candidate;
+      }
+    }
+
+    fields.push({
+      name,
+      label: required ? `${label} *` : label,
+      type,
+      value: initialValue,
+      placeholder,
+      required,
+      options,
+      min,
+      max,
+    });
+  }
+
+  return { fields, hasSecretFields };
+}
+
+function renderAddDestinationView(_state: AppUiState): DocumentFragment {
+  const frag = document.createDocumentFragment();
+
+  const header = document.createElement("div");
+  header.className = "page-header";
+  const left = document.createElement("div");
+  const h1 = document.createElement("h1");
+  h1.textContent = "Add Destination";
+  const sub = document.createElement("div");
+  sub.className = "sub";
+  sub.textContent =
+    "Discover and enable outgoing destination templates configured in connectors.config.json.";
+  left.append(h1, sub);
+
+  const headerActions = document.createElement("div");
+  headerActions.className = "row";
+  const refreshBtn = document.createElement("button");
+  refreshBtn.type = "button";
+  refreshBtn.className = "btn";
+  refreshBtn.textContent = "Refresh";
+  refreshBtn.dataset["focusKey"] = "add-dest:refresh";
+  refreshBtn.addEventListener("click", () => {
+    void openAddDestinationView();
+  });
+
+  const backBtn = document.createElement("button");
+  backBtn.type = "button";
+  backBtn.className = "btn";
+  backBtn.textContent = "← Overview";
+  backBtn.dataset["focusKey"] = "add-dest:back";
+  backBtn.addEventListener("click", () => navigateTo({ kind: "overview" }));
+
+  headerActions.append(refreshBtn, backBtn);
+  header.append(left, headerActions);
+  frag.appendChild(header);
+
+  if (destinationCatalogError) {
+    const errBanner = document.createElement("div");
+    errBanner.className = "banner error";
+    errBanner.textContent = destinationCatalogError;
+    frag.appendChild(errBanner);
+  }
+
+  if (addDestinationError) {
+    const errBanner = document.createElement("div");
+    errBanner.className = "banner error";
+    errBanner.textContent = addDestinationError;
+    frag.appendChild(errBanner);
+  }
+
+  if (destinationCatalogLoading) {
+    const loadingCard = document.createElement("div");
+    loadingCard.className = "card";
+    const msg = document.createElement("div");
+    msg.className = "sub";
+    msg.textContent = "Loading available outgoing destination templates…";
+    loadingCard.appendChild(msg);
+    frag.appendChild(loadingCard);
+    return frag;
+  }
+
+  const catalog = destinationCatalog ?? [];
+  if (catalog.length === 0) {
+    const emptyCard = document.createElement("div");
+    emptyCard.className = "card";
+    const h2 = document.createElement("h2");
+    h2.textContent = "No Additional Destinations Available";
+    const body = document.createElement("div");
+    body.className = "sub";
+    body.textContent =
+      "All outgoing destinations declared in connectors.config.json are already enabled. To register a new destination plugin (such as Muse or a custom sink), add it to connectors.config.json with enabled: false and click Refresh.";
+    emptyCard.append(h2, body);
+    frag.appendChild(emptyCard);
+    return frag;
+  }
+
+  const catalogCard = document.createElement("div");
+  catalogCard.className = "card";
+  const catHeading = document.createElement("h2");
+  catHeading.textContent = "Available Templates";
+  catalogCard.appendChild(catHeading);
+
+  const grid = document.createElement("div");
+  grid.className = "catalog-grid";
+  const selectedItem =
+    catalog.find((item) => item.id === selectedCatalogDestinationId) ?? catalog[0]!;
+  selectedCatalogDestinationId = selectedItem.id;
+
+  for (const item of catalog) {
+    const cardBtn = document.createElement("button");
+    cardBtn.type = "button";
+    cardBtn.className = "catalog-card";
+    if (item.id === selectedItem.id) {
+      cardBtn.classList.add("selected");
+    }
+    if (!item.available) {
+      cardBtn.classList.add("unavailable");
+    }
+    cardBtn.dataset["focusKey"] = `add-dest:select:${item.id}`;
+
+    const head = document.createElement("div");
+    head.className = "card-header";
+    const title = document.createElement("strong");
+    title.textContent = item.displayName;
+    const badge = createBadge(
+      item.available ? "ok" : "unavailable",
+      item.available ? "Available" : "Unavailable",
+    );
+    head.append(title, badge);
+
+    const subText = document.createElement("div");
+    subText.className = "sub";
+    subText.textContent = item.subtitle;
+
+    const idMeta = document.createElement("div");
+    idMeta.className = "route-sub";
+    idMeta.textContent = `${item.id} · ${item.platforms.join(", ")}`;
+
+    cardBtn.append(head, subText, idMeta);
+    cardBtn.addEventListener("click", () => {
+      selectedCatalogDestinationId = item.id;
+      addDestinationError = null;
+      if (currentState) {
+        render(currentState);
+      }
+    });
+    grid.appendChild(cardBtn);
+  }
+  catalogCard.appendChild(grid);
+  frag.appendChild(catalogCard);
+
+  const configCard = document.createElement("div");
+  configCard.className = "card";
+  const cfgTitle = document.createElement("h2");
+  cfgTitle.textContent = `Configure ${selectedItem.displayName}`;
+  configCard.appendChild(cfgTitle);
+
+  if (!selectedItem.available) {
+    const unavail = document.createElement("div");
+    unavail.className = "banner warn";
+    unavail.textContent =
+      selectedItem.unavailableReason ??
+      `${selectedItem.displayName} is unavailable on this platform.`;
+    configCard.appendChild(unavail);
+    frag.appendChild(configCard);
+    return frag;
+  }
+
+  const { fields, hasSecretFields } = extractFormFieldsFromConfigSchema(selectedItem);
+  if (hasSecretFields) {
+    const secretNotice = document.createElement("div");
+    secretNotice.className = "sub";
+    secretNotice.style.marginBottom = "10px";
+    secretNotice.textContent =
+      "Password and token fields are encrypted in OS keychain storage and are never saved in plaintext to connectors.user.json.";
+    configCard.appendChild(secretNotice);
+  }
+
+  const formKey = `add-destination:${selectedItem.id}`;
+  const form = document.createElement("form");
+  form.className = "ui-form";
+
+  if (fields.length === 0) {
+    const noFields = document.createElement("div");
+    noFields.className = "sub";
+    noFields.textContent = "No additional configuration fields are required for this destination.";
+    form.appendChild(noFields);
+  } else {
+    for (const field of fields) {
+      const currentVal = getFormFieldDraftValue(formKey, field);
+      const fieldWrap = document.createElement("div");
+      const isInline = field.type === "checkbox" || field.type === "toggle";
+      fieldWrap.className = isInline ? "ui-form-field inline" : "ui-form-field";
+      const inputId = `field-${formKey}-${field.name}`;
+      const focusKey = `form:${formKey}:${field.name}`;
+
+      if (isInline) {
+        const input = document.createElement("input");
+        input.type = "checkbox";
+        input.id = inputId;
+        input.checked = Boolean(currentVal);
+        input.dataset["focusKey"] = focusKey;
+        input.addEventListener("change", () => {
+          setFormFieldDraftValue(formKey, field.name, input.checked);
+        });
+        const label = document.createElement("label");
+        label.htmlFor = inputId;
+        label.className = "ui-form-label";
+        label.textContent = field.label;
+        fieldWrap.append(input, label);
+      } else if (field.type === "select") {
+        const label = document.createElement("label");
+        label.htmlFor = inputId;
+        label.className = "ui-form-label";
+        label.textContent = field.label;
+
+        const select = document.createElement("select");
+        select.id = inputId;
+        select.required = Boolean(field.required);
+        select.dataset["focusKey"] = focusKey;
+        for (const opt of field.options ?? []) {
+          const option = document.createElement("option");
+          option.value = opt.value;
+          option.textContent = opt.label;
+          select.appendChild(option);
+        }
+        select.value = String(currentVal);
+        select.addEventListener("change", () => {
+          setFormFieldDraftValue(formKey, field.name, select.value);
+        });
+        fieldWrap.append(label, select);
+      } else {
+        const label = document.createElement("label");
+        label.htmlFor = inputId;
+        label.className = "ui-form-label";
+        label.textContent = field.label;
+
+        const input = document.createElement("input");
+        input.id = inputId;
+        input.type = field.type;
+        input.value = String(currentVal);
+        if (field.placeholder) {
+          input.placeholder = field.placeholder;
+        }
+        if (field.required) {
+          input.required = true;
+        }
+        if (field.min !== undefined) {
+          input.min = String(field.min);
+        }
+        if (field.max !== undefined) {
+          input.max = String(field.max);
+        }
+        input.dataset["focusKey"] = focusKey;
+        input.addEventListener("input", () => {
+          setFormFieldDraftValue(formKey, field.name, input.value);
+        });
+        fieldWrap.append(label, input);
+      }
+      form.appendChild(fieldWrap);
+    }
+  }
+
+  const submitRow = document.createElement("div");
+  submitRow.className = "row";
+  submitRow.style.marginTop = "6px";
+
+  const submitBtn = document.createElement("button");
+  submitBtn.type = "submit";
+  submitBtn.className = "btn primary";
+  submitBtn.disabled = addDestinationSubmitting;
+  submitBtn.textContent = addDestinationSubmitting ? "Adding…" : "Add Destination";
+  submitBtn.dataset["focusKey"] = `add-dest:submit:${selectedItem.id}`;
+
+  const cancelBtn = document.createElement("button");
+  cancelBtn.type = "button";
+  cancelBtn.className = "btn";
+  cancelBtn.textContent = "Cancel";
+  cancelBtn.dataset["focusKey"] = "add-dest:cancel";
+  cancelBtn.addEventListener("click", () => {
+    navigateTo({ kind: "overview" });
+  });
+
+  submitRow.append(submitBtn, cancelBtn);
+  form.appendChild(submitRow);
+
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    if (!form.reportValidity() || addDestinationSubmitting) {
+      return;
+    }
+
+    const configPayload: Record<string, unknown> = {};
+    for (const field of fields) {
+      const val = getFormFieldDraftValue(formKey, field);
+      if (field.type === "number") {
+        if (typeof val === "number") {
+          if (Number.isFinite(val)) {
+            configPayload[field.name] = val;
+          }
+        } else if (typeof val === "string") {
+          const trimmed = val.trim();
+          if (trimmed.length > 0) {
+            const num = Number(trimmed);
+            if (Number.isFinite(num)) {
+              configPayload[field.name] = num;
+            }
+          }
+        }
+      } else if (field.type === "checkbox" || field.type === "toggle") {
+        configPayload[field.name] = Boolean(val);
+      } else {
+        const str = String(val);
+        if (str.length > 0 || field.required) {
+          configPayload[field.name] = str;
+        }
+      }
+    }
+
+    const addFn = bridge.destinations?.addDestination;
+    if (typeof addFn !== "function") {
+      addDestinationError = "Destination catalog bridge is unavailable.";
+      if (currentState) {
+        render(currentState);
+      }
+      return;
+    }
+
+    addDestinationSubmitting = true;
+    addDestinationError = null;
+    if (currentState) {
+      render(currentState);
+    }
+
+    void addFn({ id: selectedItem.id, config: configPayload })
+      .then((res) => {
+        addDestinationSubmitting = false;
+        if (!res.ok) {
+          addDestinationError =
+            res.errorMessage ?? res.errorCode ?? "Failed to add destination.";
+          render(res.state);
+          return;
+        }
+        formDrafts.delete(formKey);
+        destinationCatalog = null;
+        actionFeedbackByConnector.set(`outgoing:${selectedItem.id}`, {
+          tone: "ok",
+          message: `${selectedItem.displayName} added and active.`,
+        });
+        activeView = {
+          kind: "connector",
+          direction: "outgoing",
+          id: selectedItem.id,
+        };
+        render(res.state);
+      })
+      .catch((err) => {
+        addDestinationSubmitting = false;
+        addDestinationError = err instanceof Error ? err.message : String(err);
+        if (currentState) {
+          render(currentState);
+        }
+      });
+  });
+
+  configCard.appendChild(form);
+  frag.appendChild(configCard);
+  return frag;
+}
+
 function render(state: AppUiState): void {
   const focusSnapshot = captureFocusSnapshot();
   currentState = state;
@@ -1620,6 +2141,9 @@ function render(state: AppUiState): void {
         break;
       case "filters":
         fragment = renderFiltersView(state, activeView.id);
+        break;
+      case "add-destination":
+        fragment = renderAddDestinationView(state);
         break;
       case "diagnostics":
         fragment = renderDiagnosticsView(state);

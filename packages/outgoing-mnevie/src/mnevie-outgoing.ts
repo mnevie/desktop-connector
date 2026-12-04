@@ -1433,7 +1433,10 @@ export class MnevieOutgoingInstance implements OutgoingConnectorInstance {
     this.stopSharedCoordinatorLoops();
     this.sharedTokenProvider.abortPendingRefresh?.();
 
-    await Promise.allSettled([...this.pendingSourceRegistrations.values()]);
+    await Promise.allSettled([
+      ...this.pendingSourceRegistrations.values(),
+      ...Array.from(this.sources.values(), (entry) => entry.ingestChain),
+    ]);
 
     for (const entry of this.sources.values()) {
       this.closeSourceEntry(entry);

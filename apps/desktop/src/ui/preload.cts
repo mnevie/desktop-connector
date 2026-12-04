@@ -4,9 +4,12 @@ import type {
   ConnectorDirection,
 } from "@mnevie/connector-core/ui";
 import type {
+  AddDestinationInput,
+  AddDestinationResult,
   AppUiState,
   DesktopDiagnosticsScope,
   DesktopNavView,
+  DestinationCatalogItem,
   ExportDesktopDiagnosticsResult,
   MessagingConnectorBridge,
 } from "./ipc-types.js";
@@ -67,6 +70,15 @@ const bridge: MessagingConnectorBridge = {
         outgoingId,
         enabled,
       ) as Promise<AppUiState>,
+  },
+
+  destinations: {
+    listCatalog: () =>
+      ipcRenderer.invoke("mc:destinations:list-catalog") as Promise<
+        readonly DestinationCatalogItem[]
+      >,
+    addDestination: (input: AddDestinationInput) =>
+      ipcRenderer.invoke("mc:destinations:add", input) as Promise<AddDestinationResult>,
   },
 
   checkForUpdates: () =>
