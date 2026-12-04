@@ -14,7 +14,7 @@
     "url": "https://github.com/mnevie/messaging-connector.git"
   },
   "scripts": {
-    "build": "pnpm --filter @mnevie/connector-core run build && pnpm --filter @mnevie/outgoing-mnevie run build && pnpm --filter @mnevie/incoming-apple-messages run build && pnpm --filter @mnevie/incoming-whatsapp run build && pnpm --filter @mnevie/messaging-connector run build",
+    "build": "pnpm --filter @mnevie/connector-core run build && pnpm --filter @mnevie/outgoing-mnevie run build && pnpm --filter @mnevie/incoming-apple-messages run build && pnpm --filter @mnevie/incoming-whatsapp run build && pnpm --filter @mnevie/incoming-google-messages run build && pnpm --filter @mnevie/messaging-connector run build",
     "typecheck": "pnpm -r run typecheck",
     "lint:eslint": "eslint .",
     "check:boundaries": "node scripts/check-boundaries.mjs",

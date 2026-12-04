@@ -101,6 +101,34 @@ importers:
         specifier: ^3.24.1
         version: 3.25.76
 
+  packages/incoming-google-messages:
+    dependencies:
+      '@mnevie/connector-core':
+        specifier: workspace:*
+        version: link:../connector-core
+      '@mnevie/connector-kit':
+        specifier: file:../../vendor/mnevie-connector-kit-0.1.0.tgz
+        version: file:vendor/mnevie-connector-kit-0.1.0.tgz(supports-color@7.2.0)
+      '@mnevie/ingestion-protocol':
+        specifier: file:../../vendor/mnevie-ingestion-protocol-0.2.0.tgz
+        version: file:vendor/mnevie-ingestion-protocol-0.2.0.tgz
+      better-sqlite3-multiple-ciphers:
+        specifier: ^13.2.0
+        version: 13.2.0
+      protobufjs:
+        specifier: ^7.4.0
+        version: 7.6.6
+      qrcode:
+        specifier: ^1.5.4
+        version: 1.5.4
+      zod:
+        specifier: ^3.24.1
+        version: 3.25.76
+    devDependencies:
+      '@types/qrcode':
+        specifier: ^1.5.6
+        version: 1.5.6
+
   packages/incoming-whatsapp:
     dependencies:
       '@hapi/boom':

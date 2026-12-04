@@ -12,6 +12,7 @@ export const ALLOWED_MNEVIE_PACKAGES = new Set([
   "@mnevie/outgoing-mnevie",
   "@mnevie/incoming-apple-messages",
   "@mnevie/incoming-whatsapp",
+  "@mnevie/incoming-google-messages",
   "@mnevie/messaging-connector",
 ]);
 
