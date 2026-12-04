@@ -1,0 +1,28 @@
+{
+  "name": "@mnevie/outgoing-mnevie",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Mnevie outgoing sink plugin for Messaging Connector with single OAuth session, per-source spools, policy sync, and GCS media upload (Apache-2.0).",
+  "license": "Apache-2.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test:unit": "vitest run tests --testTimeout=30000"
+  },
+  "dependencies": {
+    "@mnevie/connector-core": "workspace:*",
+    "@mnevie/connector-kit": "0.1.0",
+    "@mnevie/ingestion-client": "0.2.0",
+    "@mnevie/ingestion-protocol": "0.2.0",
+    "zod": "^3.24.1"
+  }
+}

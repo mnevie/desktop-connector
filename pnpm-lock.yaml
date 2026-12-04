@@ -126,6 +126,24 @@ importers:
         specifier: ^3.24.1
         version: 3.25.76
 
+  packages/outgoing-mnevie:
+    dependencies:
+      '@mnevie/connector-core':
+        specifier: workspace:*
+        version: link:../connector-core
+      '@mnevie/connector-kit':
+        specifier: file:../../vendor/mnevie-connector-kit-0.1.0.tgz
+        version: file:vendor/mnevie-connector-kit-0.1.0.tgz(supports-color@7.2.0)
+      '@mnevie/ingestion-client':
+        specifier: file:../../vendor/mnevie-ingestion-client-0.2.0.tgz
+        version: file:vendor/mnevie-ingestion-client-0.2.0.tgz
+      '@mnevie/ingestion-protocol':
+        specifier: file:../../vendor/mnevie-ingestion-protocol-0.2.0.tgz
+        version: file:vendor/mnevie-ingestion-protocol-0.2.0.tgz
+      zod:
+        specifier: ^3.24.1
+        version: 3.25.76
+
 packages:
 
   '@borewit/text-codec@0.2.3':

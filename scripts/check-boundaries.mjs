@@ -9,6 +9,7 @@ export const ALLOWED_MNEVIE_PACKAGES = new Set([
   "@mnevie/ingestion-client",
   "@mnevie/connector-kit",
   "@mnevie/connector-core",
+  "@mnevie/outgoing-mnevie",
   "@mnevie/channel-texting",
   "@mnevie/channel-whatsapp",
   "@mnevie/messaging-connector",
@@ -162,9 +163,6 @@ function isTextScanTarget(file) {
 
 function checkPackageNameAllowed(pkgName, relFile) {
   if (!pkgName) return;
-  if (pkgName.startsWith("@mnevie/") && !ALLOWED_MNEVIE_PACKAGES.has(pkgName)) {
-    throw new Error(`Forbidden private @mnevie package in ${relFile}: ${pkgName}`);
-  }
   if (FORBIDDEN_APP_NAMES.has(pkgName)) {
     throw new Error(`Forbidden internal mnevie/app reference in ${relFile}: ${pkgName}`);
   }
@@ -185,6 +183,22 @@ function checkPackageNameAllowed(pkgName, relFile) {
       pkgName.startsWith("@mnevie/channel-"))
   ) {
     throw new Error(`Forbidden plugin/client dependency in ${relFile}: ${pkgName}`);
+  }
+  const outgoingDirMatch = relFile.match(/^packages\/(outgoing-[^/]+)\//);
+  if (outgoingDirMatch) {
+    const ownNpmPkg = `@mnevie/${outgoingDirMatch[1]}`;
+    if (
+      pkgName.startsWith("@mnevie/incoming-") ||
+      pkgName.startsWith("@mnevie/channel-") ||
+      (pkgName.startsWith("@mnevie/outgoing-") && pkgName !== ownNpmPkg) ||
+      FORBIDDEN_BAILEYS_PACKAGES.has(pkgName) ||
+      pkgName.toLowerCase().includes("baileys")
+    ) {
+      throw new Error(`Forbidden incoming/cross-outgoing dependency in ${relFile}: ${pkgName}`);
+    }
+  }
+  if (pkgName.startsWith("@mnevie/") && !ALLOWED_MNEVIE_PACKAGES.has(pkgName)) {
+    throw new Error(`Forbidden private @mnevie package in ${relFile}: ${pkgName}`);
   }
 }
 
@@ -275,8 +289,16 @@ export function checkBoundaries(root = ROOT) {
           }
         }
       }
-      if (relFile.startsWith("packages/connector-core/")) {
+      if (relFile.startsWith("packages/connector-core/") || relFile.startsWith("packages/outgoing-")) {
         for (const { label, regex } of LEGACY_JID_PATTERNS) {
+          const hit = content.match(regex);
+          if (hit) {
+            throw new Error(`Boundary cleanliness violation (${label}) in ${relFile}: "${hit[0]}"`);
+          }
+        }
+      }
+      if (relFile.startsWith("packages/outgoing-")) {
+        for (const { label, regex } of TEXTING_FORBIDDEN_IN_WHATSAPP) {
           const hit = content.match(regex);
           if (hit) {
             throw new Error(`Boundary cleanliness violation (${label}) in ${relFile}: "${hit[0]}"`);
