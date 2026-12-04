@@ -52,6 +52,9 @@ importers:
       '@mnevie/incoming-apple-messages':
         specifier: workspace:*
         version: link:../../packages/incoming-apple-messages
+      '@mnevie/incoming-google-messages':
+        specifier: workspace:*
+        version: link:../../packages/incoming-google-messages
       '@mnevie/incoming-whatsapp':
         specifier: workspace:*
         version: link:../../packages/incoming-whatsapp

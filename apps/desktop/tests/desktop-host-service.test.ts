@@ -1,7 +1,14 @@
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  createGoogleMessagesWorkerController,
+  createStubGoogleMessagesTransport,
+  type ParentPortLike,
+  type WorkerTransport,
+} from "@mnevie/incoming-google-messages";
 import type {
   ConnectorAppConfig,
   ConnectorPluginContext,
@@ -339,6 +346,7 @@ describe("DesktopHostService", () => {
       pluginConfigOverrides: {
         "apple-messages": { autoStartSync: false, watchChatDb: false },
         whatsapp: { autoStartWorker: false },
+        "google-messages": { autoStartWorker: false, autoConnect: false },
       },
     });
 
@@ -352,15 +360,47 @@ describe("DesktopHostService", () => {
         "https://github.com/mnevie/messaging-connector/releases/latest/download",
       );
       expect(state.platform).toBe("macos");
-      expect(state.incoming.map((s) => s.manifest.id)).toEqual(["apple-messages", "whatsapp"]);
+      expect(state.incoming.map((s) => s.manifest.id)).toEqual([
+        "apple-messages",
+        "whatsapp",
+        "google-messages",
+      ]);
       expect(state.outgoing.map((s) => s.manifest.id)).toEqual(["mnevie"]);
       expect(state.incoming.every((s) => s.available && s.snapshot !== null)).toBe(true);
       expect(state.outgoing[0]!.available).toBe(true);
 
+      const macGmsgSlot = state.incoming.find((s) => s.manifest.id === "google-messages")!;
+      expect(macGmsgSlot.manifest.capabilities.chatFilters).toBe(true);
+      expect(macGmsgSlot.filterState).not.toBeNull();
+      expect(state.routes).toContainEqual(
+        expect.objectContaining({
+          incomingId: "google-messages",
+          outgoingId: "mnevie",
+          enabled: true,
+        }),
+      );
+
       expect(fs.existsSync(path.join(macDir, "incoming", "apple-messages"))).toBe(true);
       expect(fs.existsSync(path.join(macDir, "incoming", "whatsapp"))).toBe(true);
+      expect(fs.existsSync(path.join(macDir, "incoming", "google-messages"))).toBe(true);
       expect(fs.existsSync(path.join(macDir, "outgoing", "mnevie"))).toBe(true);
+      // Verify registerSource() provisioned per-source Mnevie store for google-messages
+      expect(
+        fs.existsSync(path.join(macDir, "outgoing", "mnevie", "sources", "google-messages", "connector.db")),
+      ).toBe(true);
+
+      // Verify dynamic tray menu includes Google Messages
       expect(trayMenus.length).toBeGreaterThan(0);
+      const latestTrayLabels = (trayMenus[trayMenus.length - 1] as Array<{ label?: string }>).map(
+        (item) => item.label ?? "",
+      );
+      expect(latestTrayLabels.some((l) => l.includes("Google Messages:"))).toBe(true);
+      expect(latestTrayLabels).toContain("Open Google Messages...");
+
+      // Verify dynamic diagnostics export scope for google-messages
+      const gmsgDiag = await macHost.exportDiagnostics("incoming:google-messages");
+      expect(Object.keys(gmsgDiag.snapshot.incoming)).toEqual(["google-messages"]);
+      expect(Object.keys(gmsgDiag.snapshot.outgoing)).toEqual([]);
     } finally {
       await macHost.stop();
     }
@@ -374,6 +414,7 @@ describe("DesktopHostService", () => {
       secretStoreFactory: () => createInMemorySecretStore(),
       pluginConfigOverrides: {
         whatsapp: { autoStartWorker: false },
+        "google-messages": { autoStartWorker: false, autoConnect: false },
       },
     });
 
@@ -382,11 +423,15 @@ describe("DesktopHostService", () => {
       expect(winState.platform).toBe("windows");
       const appleSlot = winState.incoming.find((s) => s.manifest.id === "apple-messages")!;
       const waSlot = winState.incoming.find((s) => s.manifest.id === "whatsapp")!;
+      const gmsgSlot = winState.incoming.find((s) => s.manifest.id === "google-messages")!;
       expect(appleSlot.available).toBe(false);
       expect(appleSlot.snapshot).toBeNull();
       expect(appleSlot.unavailableReason).toMatch(/macos/i);
       expect(waSlot.available).toBe(true);
       expect(waSlot.snapshot).not.toBeNull();
+      expect(gmsgSlot.available).toBe(true);
+      expect(gmsgSlot.snapshot).not.toBeNull();
+      expect(gmsgSlot.manifest.capabilities.chatFilters).toBe(true);
     } finally {
       await winHost.stop();
     }
@@ -1492,11 +1537,696 @@ describe("DesktopHostService", () => {
       path.join(uiDir, "ipc-types.ts"),
       path.join(uiDir, "control-window.ts"),
     ];
-    const forbiddenTokens = ["apple-messages", "whatsapp", "ingest.mnevie.com", "texting"];
+    const forbiddenTokens = [
+      "apple-messages",
+      "whatsapp",
+      "google-messages",
+      "ingest.mnevie.com",
+      "texting",
+    ];
     for (const filePath of genericFiles) {
       const text = fs.readFileSync(filePath, "utf8");
       for (const token of forbiddenTokens) {
         expect(text.toLowerCase()).not.toContain(token);
+      }
+    }
+  });
+
+  it("renders Google Messages, Filters sub-item, and QR pairing UiBlocks automatically in schema-driven renderer.ts", async () => {
+    const dir = makeTempDir();
+    const { adapters } = createTestHostAdapters(dir, "macos");
+    const controllers: Array<{ dispose(): void }> = [];
+
+    const stubProtocol = createStubGoogleMessagesTransport({
+      qrPayload: "https://g.co/messages/pair#c=renderer-smoke-qr",
+    });
+
+    const createInMemoryWorkerTransport = (): WorkerTransport => {
+      const toWorker = new EventEmitter();
+      const toMain = new EventEmitter();
+      const queuedToMain: unknown[] = [];
+      let mainSubscribed = false;
+
+      const port: ParentPortLike = {
+        postMessage: (msg) =>
+          queueMicrotask(() => {
+            if (!mainSubscribed) queuedToMain.push(msg);
+            else toMain.emit("message", msg);
+          }),
+        on: (_ev, listener) => toWorker.on("message", listener),
+        off: (_ev, listener) => toWorker.off("message", listener),
+      };
+
+      const controller = createGoogleMessagesWorkerController(port, {
+        createProtocolClient: () => stubProtocol,
+      });
+      controllers.push(controller);
+
+      return {
+        postMessage: (msg) => queueMicrotask(() => toWorker.emit("message", { data: msg })),
+        onMessage: (listener) => {
+          mainSubscribed = true;
+          toMain.on("message", listener);
+          while (queuedToMain.length > 0) {
+            const buffered = queuedToMain.shift();
+            queueMicrotask(() => listener(buffered));
+          }
+          return () => toMain.off("message", listener);
+        },
+        onExit: (listener) => {
+          toMain.on("exit", listener);
+          return () => toMain.off("exit", listener);
+        },
+        kill: () => true,
+      };
+    };
+
+    const host = await startDesktopHostService({
+      userDataDir: dir,
+      platformKind: "macos",
+      adapters,
+      secretStoreFactory: () => createInMemorySecretStore(),
+      pluginConfigOverrides: {
+        "apple-messages": { autoStartSync: false, watchChatDb: false },
+        whatsapp: { autoStartWorker: false },
+        "google-messages": {
+          autoStartWorker: false,
+          autoConnect: false,
+          createWorkerTransport: createInMemoryWorkerTransport,
+        },
+      },
+    });
+
+    class DomClassList {
+      private readonly set = new Set<string>();
+      add(...tokens: string[]) {
+        for (const t of tokens) this.set.add(t);
+      }
+      remove(...tokens: string[]) {
+        for (const t of tokens) this.set.delete(t);
+      }
+      toggle(token: string, force?: boolean) {
+        if (force === undefined) {
+          if (this.set.has(token)) this.set.delete(token);
+          else this.set.add(token);
+        } else if (force) {
+          this.set.add(token);
+        } else {
+          this.set.delete(token);
+        }
+      }
+      contains(token: string) {
+        return this.set.has(token);
+      }
+    }
+
+    class DomElement {
+      readonly tagName: string;
+      id = "";
+      className = "";
+      readonly classList = new DomClassList();
+      readonly dataset: Record<string, string> = {};
+      readonly style: Record<string, string> = {};
+      readonly attributes = new Map<string, string>();
+      readonly children: DomNode[] = [];
+      readonly listeners = new Map<string, Array<(ev: unknown) => void>>();
+      textContent = "";
+      disabled = false;
+      htmlFor = "";
+      type = "";
+      value = "";
+      checked = false;
+      placeholder = "";
+      required = false;
+      min = "";
+      max = "";
+      alt = "";
+      src = "";
+
+      constructor(tagName: string) {
+        this.tagName = tagName.toLowerCase();
+      }
+      setAttribute(name: string, val: string) {
+        this.attributes.set(name, val);
+      }
+      append(...nodes: DomNode[]) {
+        this.children.push(...nodes);
+      }
+      appendChild(node: DomNode) {
+        this.children.push(node);
+        return node;
+      }
+      replaceChildren(...nodes: DomNode[]) {
+        this.children.length = 0;
+        for (const n of nodes) {
+          if (n instanceof DomDocumentFragment) this.children.push(...n.children);
+          else this.children.push(n);
+        }
+      }
+      addEventListener(type: string, fn: (ev: unknown) => void) {
+        const list = this.listeners.get(type) ?? [];
+        list.push(fn);
+        this.listeners.set(type, list);
+      }
+      reportValidity() {
+        return true;
+      }
+      focus() {
+        domDoc.activeElement = this;
+      }
+    }
+
+    class DomInputElement extends DomElement {
+      selectionStart: number | null = null;
+      selectionEnd: number | null = null;
+      constructor() {
+        super("input");
+      }
+      setSelectionRange(start: number, end: number) {
+        this.selectionStart = start;
+        this.selectionEnd = end;
+      }
+    }
+
+    class DomTextNode {
+      constructor(public textContent: string) {}
+    }
+
+    class DomDocumentFragment {
+      readonly children: DomNode[] = [];
+      append(...nodes: DomNode[]) {
+        this.children.push(...nodes);
+      }
+      appendChild(node: DomNode) {
+        this.children.push(node);
+        return node;
+      }
+    }
+
+    type DomNode = DomElement | DomTextNode | DomDocumentFragment;
+
+    const byId = new Map<string, DomElement>();
+    const brandTitle = new DomElement("div");
+    brandTitle.id = "brand-title";
+    const sidebarMeta = new DomElement("div");
+    sidebarMeta.id = "sidebar-meta";
+    const navList = new DomElement("nav");
+    navList.id = "nav-list";
+    const globalErr = new DomElement("div");
+    globalErr.id = "global-error-banner";
+    const viewHost = new DomElement("div");
+    viewHost.id = "view-host";
+    for (const el of [brandTitle, sidebarMeta, navList, globalErr, viewHost]) {
+      byId.set(el.id, el);
+    }
+
+    const collectAll = (root: DomNode, out: DomElement[] = []): DomElement[] => {
+      if (root instanceof DomElement || root instanceof DomDocumentFragment) {
+        for (const child of root.children) {
+          if (child instanceof DomElement) out.push(child);
+          collectAll(child, out);
+        }
+      }
+      return out;
+    };
+
+    const domDoc = {
+      activeElement: null as DomElement | null,
+      createElement: (tag: string) =>
+        tag.toLowerCase() === "input" ? new DomInputElement() : new DomElement(tag),
+      createDocumentFragment: () => new DomDocumentFragment(),
+      createTextNode: (text: string) => new DomTextNode(text),
+      getElementById: (id: string) =>
+        byId.get(id) ?? collectAll(viewHost).find((el) => el.id === id) ?? null,
+      querySelectorAll: (selector: string) =>
+        selector === "[data-focus-key]"
+          ? [...collectAll(navList), ...collectAll(viewHost)].filter((el) =>
+              Boolean(el.dataset["focusKey"]),
+            )
+          : [],
+    };
+
+    let navListener: ((view: DesktopNavView) => void) | null = null;
+    const bridge: MessagingConnectorBridge = {
+      getState: async () => host.getUiState(),
+      onStateChanged: (listener) => host.onStateChanged(listener),
+      onNavigateView: (listener) => {
+        navListener = listener;
+        return () => {
+          navListener = null;
+        };
+      },
+      invokeAction: (dir, id, actionId, payload) => host.invokeAction(dir, id, actionId, payload),
+      filters: host.filters,
+      routes: host.routes,
+      checkForUpdates: () => host.checkForUpdates(),
+      downloadAndInstallUpdate: () => host.downloadAndInstallUpdate(),
+      quitAndInstallUpdate: async () => host.quitAndInstallUpdate(),
+      exportDiagnostics: (scope) => host.exportDiagnostics(scope),
+    };
+
+    const g = globalThis as Record<string, unknown>;
+    const prevWindow = g["window"];
+    const prevDocument = g["document"];
+    const prevHtmlElement = g["HTMLElement"];
+    const prevHtmlInputElement = g["HTMLInputElement"];
+
+    try {
+      vi.resetModules();
+      g["HTMLElement"] = DomElement;
+      g["HTMLInputElement"] = DomInputElement;
+      g["document"] = domDoc;
+      g["window"] = { messagingConnector: bridge };
+
+      const rendererModulePath = "../src/ui/renderer.js";
+      await import(rendererModulePath);
+      await new Promise((r) => setTimeout(r, 20));
+
+      // Sidebar renders Google Messages and its Filters sub-item automatically
+      const navButtons = collectAll(navList);
+      expect(
+        navButtons.some((el) => el.dataset["focusKey"] === "nav:incoming:google-messages"),
+      ).toBe(true);
+      expect(
+        navButtons.some((el) => el.dataset["focusKey"] === "nav:filters:google-messages"),
+      ).toBe(true);
+
+      // Trigger QR pairing action and navigate to Google Messages detail view
+      const pairRes = await host.invokeAction("incoming", "google-messages", "start_pairing");
+      expect(pairRes.ok).toBe(true);
+      navListener!({ kind: "connector", direction: "incoming", id: "google-messages" });
+      await new Promise((r) => setTimeout(r, 20));
+
+      const detailElements = collectAll(viewHost);
+      const qrImg = detailElements.find((el) => el.tagName === "img");
+      expect(qrImg).toBeDefined();
+      expect(qrImg!.src).toMatch(/^data:image\/png;base64,/);
+      expect(
+        detailElements.some((el) => el.textContent.includes("Google Messages Device Pairing")),
+      ).toBe(true);
+
+      // Navigate to Google Messages Filters view
+      navListener!({ kind: "filters", id: "google-messages" });
+      await new Promise((r) => setTimeout(r, 10));
+      const filterElements = collectAll(viewHost);
+      expect(
+        filterElements.some((el) => el.textContent.includes("Google Messages › Filters")),
+      ).toBe(true);
+    } finally {
+      g["window"] = prevWindow;
+      g["document"] = prevDocument;
+      g["HTMLElement"] = prevHtmlElement;
+      g["HTMLInputElement"] = prevHtmlInputElement;
+      await host.stop();
+      for (const c of controllers) {
+        c.dispose();
+      }
+    }
+  });
+
+  it("boots google-messages from packaged connectors.config.json without overrides and makes zero unsolicited network calls on macOS and Windows", async () => {
+    const networkCalls: Array<{ kind: string; url: string }> = [];
+    const origFetch = globalThis.fetch;
+    const origWebSocket = globalThis.WebSocket;
+
+    globalThis.fetch = (async (input: Parameters<typeof fetch>[0]) => {
+      networkCalls.push({ kind: "fetch", url: String(input) });
+      throw new Error(`Unexpected fetch on boot: ${String(input)}`);
+    }) as typeof fetch;
+
+    globalThis.WebSocket = class SpyWebSocket {
+      constructor(url: string | URL) {
+        networkCalls.push({ kind: "WebSocket", url: String(url) });
+        throw new Error(`Unexpected WebSocket on boot: ${String(url)}`);
+      }
+    } as unknown as typeof WebSocket;
+
+    try {
+      for (const platformKind of ["macos", "windows"] as const) {
+        const dir = makeTempDir();
+        const { adapters } = createTestHostAdapters(dir, platformKind);
+        const host = await startDesktopHostService({
+          userDataDir: dir,
+          platformKind,
+          adapters,
+          secretStoreFactory: () => createInMemorySecretStore(),
+          // Intentionally omit google-messages override to verify real defaultConfig (autoStartWorker: true, autoConnect: true)
+          pluginConfigOverrides: {
+            "apple-messages": { autoStartSync: false, watchChatDb: false },
+            whatsapp: { autoStartWorker: false },
+          },
+        });
+
+        try {
+          const state = host.getUiState();
+          const gmsg = state.incoming.find((s) => s.manifest.id === "google-messages");
+          expect(gmsg?.available).toBe(true);
+          expect(gmsg?.snapshot?.status).toBe("disconnected");
+          expect(
+            fs.existsSync(
+              path.join(dir, "outgoing", "mnevie", "sources", "google-messages", "connector.db"),
+            ),
+          ).toBe(true);
+        } finally {
+          await host.stop();
+        }
+      }
+
+      expect(networkCalls).toEqual([]);
+    } finally {
+      globalThis.fetch = origFetch;
+      globalThis.WebSocket = origWebSocket;
+    }
+  });
+
+  it("toggles live Google Messages chat exclusions, attachments, and filter mode through schema-driven renderer.ts", async () => {
+    const dir = makeTempDir();
+    const { adapters } = createTestHostAdapters(dir, "macos");
+    const controllers: Array<{ dispose(): void }> = [];
+
+    const stubProtocol = createStubGoogleMessagesTransport({
+      qrPayload: "https://g.co/messages/pair#c=filter-toggle-qr",
+    });
+
+    const createInMemoryWorkerTransport = (): WorkerTransport => {
+      const toWorker = new EventEmitter();
+      const toMain = new EventEmitter();
+      const queuedToMain: unknown[] = [];
+      let mainSubscribed = false;
+
+      const port: ParentPortLike = {
+        postMessage: (msg) =>
+          queueMicrotask(() => {
+            if (!mainSubscribed) queuedToMain.push(msg);
+            else toMain.emit("message", msg);
+          }),
+        on: (_ev, listener) => toWorker.on("message", listener),
+        off: (_ev, listener) => toWorker.off("message", listener),
+      };
+
+      const controller = createGoogleMessagesWorkerController(port, {
+        createProtocolClient: () => stubProtocol,
+      });
+      controllers.push(controller);
+
+      return {
+        postMessage: (msg) => queueMicrotask(() => toWorker.emit("message", { data: msg })),
+        onMessage: (listener) => {
+          mainSubscribed = true;
+          toMain.on("message", listener);
+          while (queuedToMain.length > 0) {
+            const buffered = queuedToMain.shift();
+            queueMicrotask(() => listener(buffered));
+          }
+          return () => toMain.off("message", listener);
+        },
+        onExit: (listener) => {
+          toMain.on("exit", listener);
+          return () => toMain.off("exit", listener);
+        },
+        kill: () => true,
+      };
+    };
+
+    const host = await startDesktopHostService({
+      userDataDir: dir,
+      platformKind: "macos",
+      adapters,
+      secretStoreFactory: () => createInMemorySecretStore(),
+      pluginConfigOverrides: {
+        "apple-messages": { autoStartSync: false, watchChatDb: false },
+        whatsapp: { autoStartWorker: false },
+        "google-messages": {
+          autoStartWorker: false,
+          autoConnect: false,
+          createWorkerTransport: createInMemoryWorkerTransport,
+        },
+      },
+    });
+
+    class DomClassList {
+      private readonly set = new Set<string>();
+      add(...tokens: string[]) {
+        for (const t of tokens) this.set.add(t);
+      }
+      remove(...tokens: string[]) {
+        for (const t of tokens) this.set.delete(t);
+      }
+      toggle(token: string, force?: boolean) {
+        if (force === undefined) {
+          if (this.set.has(token)) this.set.delete(token);
+          else this.set.add(token);
+        } else if (force) {
+          this.set.add(token);
+        } else {
+          this.set.delete(token);
+        }
+      }
+      contains(token: string) {
+        return this.set.has(token);
+      }
+    }
+
+    class DomElement {
+      readonly tagName: string;
+      id = "";
+      className = "";
+      readonly classList = new DomClassList();
+      readonly dataset: Record<string, string> = {};
+      readonly style: Record<string, string> = {};
+      readonly attributes = new Map<string, string>();
+      readonly children: DomNode[] = [];
+      readonly listeners = new Map<string, Array<(ev: unknown) => void>>();
+      textContent = "";
+      disabled = false;
+      htmlFor = "";
+      type = "";
+      value = "";
+      checked = false;
+      placeholder = "";
+      required = false;
+      min = "";
+      max = "";
+      alt = "";
+      src = "";
+
+      constructor(tagName: string) {
+        this.tagName = tagName.toLowerCase();
+      }
+      setAttribute(name: string, val: string) {
+        this.attributes.set(name, val);
+      }
+      append(...nodes: DomNode[]) {
+        this.children.push(...nodes);
+      }
+      appendChild(node: DomNode) {
+        this.children.push(node);
+        return node;
+      }
+      replaceChildren(...nodes: DomNode[]) {
+        this.children.length = 0;
+        for (const n of nodes) {
+          if (n instanceof DomDocumentFragment) this.children.push(...n.children);
+          else this.children.push(n);
+        }
+      }
+      addEventListener(type: string, fn: (ev: unknown) => void) {
+        const list = this.listeners.get(type) ?? [];
+        list.push(fn);
+        this.listeners.set(type, list);
+      }
+      dispatchEvent(type: string) {
+        for (const fn of this.listeners.get(type) ?? []) {
+          fn({ preventDefault: () => {} });
+        }
+      }
+      reportValidity() {
+        return true;
+      }
+      focus() {
+        domDoc.activeElement = this;
+      }
+    }
+
+    class DomInputElement extends DomElement {
+      selectionStart: number | null = null;
+      selectionEnd: number | null = null;
+      constructor() {
+        super("input");
+      }
+      setSelectionRange(start: number, end: number) {
+        this.selectionStart = start;
+        this.selectionEnd = end;
+      }
+    }
+
+    class DomTextNode {
+      constructor(public textContent: string) {}
+    }
+
+    class DomDocumentFragment {
+      readonly children: DomNode[] = [];
+      append(...nodes: DomNode[]) {
+        this.children.push(...nodes);
+      }
+      appendChild(node: DomNode) {
+        this.children.push(node);
+        return node;
+      }
+    }
+
+    type DomNode = DomElement | DomTextNode | DomDocumentFragment;
+
+    const byId = new Map<string, DomElement>();
+    const brandTitle = new DomElement("div");
+    brandTitle.id = "brand-title";
+    const sidebarMeta = new DomElement("div");
+    sidebarMeta.id = "sidebar-meta";
+    const navList = new DomElement("nav");
+    navList.id = "nav-list";
+    const globalErr = new DomElement("div");
+    globalErr.id = "global-error-banner";
+    const viewHost = new DomElement("div");
+    viewHost.id = "view-host";
+    for (const el of [brandTitle, sidebarMeta, navList, globalErr, viewHost]) {
+      byId.set(el.id, el);
+    }
+
+    const collectAll = (root: DomNode, out: DomElement[] = []): DomElement[] => {
+      if (root instanceof DomElement || root instanceof DomDocumentFragment) {
+        for (const child of root.children) {
+          if (child instanceof DomElement) out.push(child);
+          collectAll(child, out);
+        }
+      }
+      return out;
+    };
+
+    const domDoc = {
+      activeElement: null as DomElement | null,
+      createElement: (tag: string) =>
+        tag.toLowerCase() === "input" ? new DomInputElement() : new DomElement(tag),
+      createDocumentFragment: () => new DomDocumentFragment(),
+      createTextNode: (text: string) => new DomTextNode(text),
+      getElementById: (id: string) =>
+        byId.get(id) ?? collectAll(viewHost).find((el) => el.id === id) ?? null,
+      querySelectorAll: (selector: string) =>
+        selector === "[data-focus-key]"
+          ? [...collectAll(navList), ...collectAll(viewHost)].filter((el) =>
+              Boolean(el.dataset["focusKey"]),
+            )
+          : [],
+    };
+
+    let navListener: ((view: DesktopNavView) => void) | null = null;
+    const bridge: MessagingConnectorBridge = {
+      getState: async () => host.getUiState(),
+      onStateChanged: (listener) => host.onStateChanged(listener),
+      onNavigateView: (listener) => {
+        navListener = listener;
+        return () => {
+          navListener = null;
+        };
+      },
+      invokeAction: (dir, id, actionId, payload) => host.invokeAction(dir, id, actionId, payload),
+      filters: host.filters,
+      routes: host.routes,
+      checkForUpdates: () => host.checkForUpdates(),
+      downloadAndInstallUpdate: () => host.downloadAndInstallUpdate(),
+      quitAndInstallUpdate: async () => host.quitAndInstallUpdate(),
+      exportDiagnostics: (scope) => host.exportDiagnostics(scope),
+    };
+
+    const g = globalThis as Record<string, unknown>;
+    const prevWindow = g["window"];
+    const prevDocument = g["document"];
+    const prevHtmlElement = g["HTMLElement"];
+    const prevHtmlInputElement = g["HTMLInputElement"];
+
+    try {
+      vi.resetModules();
+      g["HTMLElement"] = DomElement;
+      g["HTMLInputElement"] = DomInputElement;
+      g["document"] = domDoc;
+      g["window"] = { messagingConnector: bridge };
+
+      const rendererModulePath = "../src/ui/renderer.js";
+      await import(rendererModulePath);
+      await new Promise((r) => setTimeout(r, 20));
+
+      const pairRes = await host.invokeAction("incoming", "google-messages", "start_pairing");
+      expect(pairRes.ok).toBe(true);
+
+      await stubProtocol.emitPaired({
+        pairKey: "filter-pair-key",
+        sessionToken: "filter-session-tok",
+        deviceId: "filter-dev-1",
+        mobileId: "filter-mob-1",
+        pairedAtIso: "2026-12-04T00:00:00.000Z",
+        accountPhoneE164: "+15550007777",
+        accountDisplayName: "Filter Phone",
+      });
+      await stubProtocol.emitConversations([
+        {
+          threadId: "thread-live-1",
+          title: "Live Filter Chat",
+          isGroup: false,
+          isRcs: true,
+          protocol: "rcs",
+          lastMessageAtMs: Date.parse("2026-12-04T01:00:00.000Z"),
+        },
+      ]);
+      await new Promise((r) => setTimeout(r, 20));
+
+      navListener!({ kind: "filters", id: "google-messages" });
+      await new Promise((r) => setTimeout(r, 20));
+
+      const findByFocusKey = (key: string) =>
+        collectAll(viewHost).find((el) => el.dataset["focusKey"] === key);
+
+      const attToggle = findByFocusKey("filter-att:google-messages:gmsg:thread-live-1") as DomInputElement;
+      expect(attToggle).toBeDefined();
+      expect(attToggle.checked).toBe(false);
+      attToggle.checked = true;
+      attToggle.dispatchEvent("change");
+      await new Promise((r) => setTimeout(r, 20));
+
+      let filterState = host
+        .getUiState()
+        .incoming.find((s) => s.manifest.id === "google-messages")?.filterState;
+      expect(filterState?.chats[0]?.attachmentsEnabled).toBe(true);
+
+      const syncToggle = findByFocusKey("filter-sync:google-messages:gmsg:thread-live-1") as DomInputElement;
+      expect(syncToggle).toBeDefined();
+      expect(syncToggle.checked).toBe(true);
+      syncToggle.checked = false;
+      syncToggle.dispatchEvent("change");
+      await new Promise((r) => setTimeout(r, 20));
+
+      filterState = host
+        .getUiState()
+        .incoming.find((s) => s.manifest.id === "google-messages")?.filterState;
+      expect(filterState?.excludedCount).toBe(1);
+      expect(filterState?.includedCount).toBe(0);
+
+      const modeSelect = findByFocusKey("filter-mode:google-messages")!;
+      expect(modeSelect).toBeDefined();
+      modeSelect.value = "opt_in";
+      modeSelect.dispatchEvent("change");
+      await new Promise((r) => setTimeout(r, 20));
+
+      filterState = host
+        .getUiState()
+        .incoming.find((s) => s.manifest.id === "google-messages")?.filterState;
+      expect(filterState?.filterMode).toBe("opt_in");
+    } finally {
+      g["window"] = prevWindow;
+      g["document"] = prevDocument;
+      g["HTMLElement"] = prevHtmlElement;
+      g["HTMLInputElement"] = prevHtmlInputElement;
+      await host.stop();
+      for (const c of controllers) {
+        c.dispose();
       }
     }
   });

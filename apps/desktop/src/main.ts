@@ -10,6 +10,11 @@ import {
   createElectronUtilityProcessTransport,
   serializeWithBufferJson,
 } from "@mnevie/incoming-whatsapp";
+import {
+  EncryptedGoogleMessagesSessionStore,
+  GoogleMessagesWorkerBridge,
+  createElectronGoogleMessagesTransport,
+} from "@mnevie/incoming-google-messages";
 import { createContentFreeCrashReporter } from "@mnevie/connector-kit/diagnostics";
 import {
   ElectronSafeStorageSecretStore,
@@ -41,6 +46,7 @@ async function runDesktopElectronSmoke(): Promise<{
   safeStorageAvailable: boolean;
   signalStoreOk: boolean;
   utilityProcessOk: boolean;
+  googleMessagesOk: boolean;
   uiSandboxOk: boolean;
   hostServiceOk: boolean;
 }> {
@@ -69,23 +75,29 @@ async function runDesktopElectronSmoke(): Promise<{
       dbPath: paths.dbPath,
       secretStore,
     });
-    const signalStore = await EncryptedSignalStore.open({
-      store,
-      secretStore,
-    });
-    const batchRes = signalStore.setKeysJsonBatched([
-      {
-        category: "pre-key",
-        id: "smoke-1",
-        valueJson: serializeWithBufferJson({
-          public: Buffer.from("pub-smoke"),
-          private: Buffer.from("priv-smoke"),
-        }),
-      },
-    ]);
-    assert.equal(batchRes.written, 1);
-    signalStore.close();
-    store.close();
+    try {
+      const signalStore = await EncryptedSignalStore.open({
+        store,
+        secretStore,
+      });
+      try {
+        const batchRes = signalStore.setKeysJsonBatched([
+          {
+            category: "pre-key",
+            id: "smoke-1",
+            valueJson: serializeWithBufferJson({
+              public: Buffer.from("pub-smoke"),
+              private: Buffer.from("priv-smoke"),
+            }),
+          },
+        ]);
+        assert.equal(batchRes.written, 1);
+      } finally {
+        signalStore.close();
+      }
+    } finally {
+      store.close();
+    }
 
     // Verify Baileys ESM utilityProcess worker launch and ping round-trip.
     const bridge = new BaileysWorkerBridge({
@@ -104,6 +116,51 @@ async function runDesktopElectronSmoke(): Promise<{
       assert.equal(pingOk, true);
     } finally {
       bridge.dispose();
+    }
+
+    // Verify EncryptedGoogleMessagesSessionStore + GoogleMessagesWorkerBridge utilityProcess round-trip.
+    const gmsgPaths = createDirectoryAppPaths(path.join(tempDir, "gmessages-smoke"));
+    fs.mkdirSync(path.dirname(gmsgPaths.dbPath), { recursive: true, mode: 0o700 });
+    const gmsgSecretStore = safeStorageAvailable
+      ? new ElectronSafeStorageSecretStore({ secretsDir: gmsgPaths.secretsDir })
+      : createInMemorySecretStore();
+    const gmsgStore = await EncryptedConnectorStore.open({
+      dbPath: gmsgPaths.dbPath,
+      secretStore: gmsgSecretStore,
+    });
+    try {
+      const gmsgSessionStore = await EncryptedGoogleMessagesSessionStore.open({
+        store: gmsgStore,
+        secretStore: gmsgSecretStore,
+      });
+      try {
+        gmsgSessionStore.saveSession({
+          pairKey: "smoke-pair-key",
+          sessionToken: "smoke-session-token",
+          deviceId: "smoke-device-id",
+          mobileId: "smoke-mobile-id",
+          pairedAtIso: "2026-12-04T00:00:00.000Z",
+        });
+        assert.equal(gmsgSessionStore.hasSession(), true);
+        assert.equal(gmsgSessionStore.loadSession()?.deviceId, "smoke-device-id");
+      } finally {
+        gmsgSessionStore.close();
+      }
+    } finally {
+      gmsgStore.close();
+    }
+
+    const gmsgBridge = new GoogleMessagesWorkerBridge({
+      transport: createElectronGoogleMessagesTransport({
+        serviceName: "mnevie-desktop-gmessages-smoke",
+      }),
+    });
+    try {
+      await gmsgBridge.waitUntilReady(10_000);
+      const gmsgPingOk = await gmsgBridge.ping();
+      assert.equal(gmsgPingOk, true);
+    } finally {
+      gmsgBridge.dispose();
     }
 
     // Verify ControlWindow HTML + sandboxed preload load.
@@ -142,17 +199,27 @@ async function runDesktopElectronSmoke(): Promise<{
         whatsapp: {
           autoStartWorker: false,
         },
+        "google-messages": {
+          autoStartWorker: false,
+          autoConnect: false,
+        },
       },
     });
-    assert.equal(hostService.acquired, true);
-    const uiState = hostService.getUiState();
-    const waSlot = uiState.incoming.find((slot) => slot.manifest.id === "whatsapp");
-    const appleSlot = uiState.incoming.find((slot) => slot.manifest.id === "apple-messages");
-    const mnevieSlot = uiState.outgoing.find((slot) => slot.manifest.id === "mnevie");
-    assert.equal(waSlot?.available, true);
-    assert.equal(appleSlot?.available, getPlatformKind() === "macos");
-    assert.equal(mnevieSlot?.available, true);
-    await hostService.stop();
+    try {
+      assert.equal(hostService.acquired, true);
+      const uiState = hostService.getUiState();
+      const waSlot = uiState.incoming.find((slot) => slot.manifest.id === "whatsapp");
+      const appleSlot = uiState.incoming.find((slot) => slot.manifest.id === "apple-messages");
+      const gmsgSlot = uiState.incoming.find((slot) => slot.manifest.id === "google-messages");
+      const mnevieSlot = uiState.outgoing.find((slot) => slot.manifest.id === "mnevie");
+      assert.equal(waSlot?.available, true);
+      assert.equal(appleSlot?.available, getPlatformKind() === "macos");
+      assert.equal(gmsgSlot?.available, true);
+      assert.equal(gmsgSlot?.manifest.capabilities.chatFilters, true);
+      assert.equal(mnevieSlot?.available, true);
+    } finally {
+      await hostService.stop();
+    }
 
     return {
       ok: true,
@@ -163,6 +230,7 @@ async function runDesktopElectronSmoke(): Promise<{
       safeStorageAvailable,
       signalStoreOk: true,
       utilityProcessOk: true,
+      googleMessagesOk: true,
       uiSandboxOk: true,
       hostServiceOk: true,
     };
